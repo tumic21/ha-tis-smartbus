@@ -141,6 +141,17 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     gateway.read_outputs(self._output_addresses, READ_TIMEOUT),
                 )
                 previous = self.data or GatewayData({}, {})
+                received_status = any(
+                    values is not None for replies in (inputs, outputs) for values in replies.values()
+                )
+                if not received_status:
+                    now = monotonic()
+                    if not any(
+                        reading.expires_at > now
+                        for readings in (previous.inputs, previous.outputs)
+                        for reading in readings.values()
+                    ):
+                        raise UpdateFailed(f"No module status replies from {self.host} over UDP/{DEFAULT_PORT}")
                 return GatewayData(
                     merge_readings(previous.inputs, inputs, started_at),
                     merge_readings(previous.outputs, outputs, started_at),
