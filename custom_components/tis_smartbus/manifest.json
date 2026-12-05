@@ -1,0 +1,17 @@
+{
+  "domain": "tis_smartbus",
+  "name": "TIS SmartBus",
+  "codeowners": [
+    "@tumic21"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/tumic21/ha-tis-smartbus#readme",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/tumic21/ha-tis-smartbus/issues",
+  "requirements": [
+    "tis-smartbus==0.1.3"
+  ],
+  "single_config_entry": true,
+  "version": "0.5.0"
+}

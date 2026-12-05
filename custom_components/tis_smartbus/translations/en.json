@@ -1,0 +1,123 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up TIS SmartBus",
+        "description": "Enter the gateway address. Enter module addresses directly or leave them blank to scan.",
+        "data": {
+          "host": "Gateway IPv4 address",
+          "module_addresses": "Module addresses"
+        },
+        "data_description": {
+          "module_addresses": "Separate addresses with commas or spaces. Example 1.10, 1.11"
+        }
+      },
+      "gateway_address": {
+        "title": "Change the TIS gateway address",
+        "description": "The existing modules and channel identities will be kept.",
+        "data": {
+          "host": "Gateway IPv4 address"
+        }
+      },
+      "select_modules": {
+        "title": "Add TIS modules",
+        "description": "Select modules or enter their addresses. Home Assistant checks each module for inputs and outputs.",
+        "data": {
+          "discovered_modules": "Discovered modules",
+          "module_addresses": "Module addresses",
+          "rescan": "Scan again"
+        },
+        "data_description": {
+          "module_addresses": "Separate addresses with commas or spaces. Example 1.10, 1.11"
+        }
+      },
+      "reconfigure_menu": {
+        "title": "Reconfigure TIS SmartBus"
+      },
+      "scan_modules": {
+        "title": "Discover TIS modules"
+      },
+      "add_by_address": {
+        "title": "Add TIS modules by address",
+        "description": "Enter the bus addresses of the modules to add. Home Assistant checks each for inputs and outputs.",
+        "data": {
+          "module_addresses": "Module addresses"
+        },
+        "data_description": {
+          "module_addresses": "Separate addresses with commas or spaces. Example 1.10, 1.11"
+        }
+      }
+    },
+    "error": {
+      "invalid_host": "Enter an IPv4 address.",
+      "invalid_addresses": "Enter bus addresses in subnet.device format, with each number from 1 to 254.",
+      "no_modules": "Select at least one module or enter a module address.",
+      "cannot_connect": "Could not open the connection to the gateway on UDP port {port}.",
+      "no_channel_status": "No input or output status was received for {addresses}. Check the module addresses and UDP connectivity.",
+      "invalid_module_selection": "Select modules from the current discovery list.",
+      "no_new_modules": "The selected modules are already configured. Choose another module or scan again.",
+      "cannot_discover": "Could not scan the gateway on UDP port {port}. Check that the integration is running, then try again.",
+      "gateway_changed": "The gateway address changed during this step. Scan again before adding modules.",
+      "module_changed": "The module at {address} no longer reports its configured model."
+    },
+    "abort": {
+      "already_configured": "This integration is already configured.",
+      "reconfigure_successful": "Gateway address updated.",
+      "modules_added": "The selected modules have been added."
+    },
+    "progress": {
+      "discover_modules": "Checking for TIS modules and reading output status. Allow a few minutes per bus subnet."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "input": {
+        "name": "Input {channel}"
+      }
+    },
+    "sensor": {
+      "output_level": {
+        "name": "Output {channel} level"
+      }
+    },
+    "switch": {
+      "relay": {
+        "name": "Relay {channel}"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Enable relay control",
+        "description": "Choose the relay channels you want Home Assistant to control. To add modules, choose Reconfigure from the integration menu.",
+        "data": {
+          "writable_relays": "Writable relay channels"
+        }
+      }
+    },
+    "abort": {
+      "no_relay_outputs": "No configured relay modules are currently verified. Check the gateway and module status, then try again."
+    },
+    "error": {
+      "invalid_relay_channels": "Select only channels from verified relay modules."
+    }
+  },
+  "exceptions": {
+    "relay_not_enabled": {
+      "message": "Relay {address} channel {channel} is not enabled for control."
+    },
+    "relay_status_missing": {
+      "message": "Could not verify the current state of relay {address} channel {channel}."
+    },
+    "relay_module_changed": {
+      "message": "Relay {address} channel {channel} did not report the configured module model."
+    },
+    "relay_unconfirmed": {
+      "message": "Relay {address} channel {channel} did not confirm its state after the command."
+    },
+    "relay_mismatch": {
+      "message": "Relay {address} channel {channel} reported {reported}% after being set to {requested}%."
+    }
+  }
+}

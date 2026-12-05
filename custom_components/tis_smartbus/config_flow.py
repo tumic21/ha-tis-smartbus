@@ -1,0 +1,487 @@
+"""Discover and configure input and output channels on a TIS gateway."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import asdict, replace
+from ipaddress import IPv4Address
+from itertools import batched
+from typing import Any
+
+import probatio
+from homeassistant.config_entries import (
+    SOURCE_RECONFIGURE,
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
+from homeassistant.const import CONF_HOST
+from homeassistant.core import callback
+from homeassistant.helpers.selector import (
+    BooleanSelector,
+    SelectOptionDict,
+    SelectSelector,
+    SelectSelectorConfig,
+    TextSelector,
+)
+from tis_smartbus import DEFAULT_PORT, Category, DiscoveredDevice
+
+from .const import (
+    CONF_MODULES,
+    CONF_MODULE_ADDRESSES,
+    CONF_WRITABLE_RELAYS,
+    DOMAIN,
+    READ_TIMEOUT,
+)
+from .coordinator import Module, TISConfigEntry
+from .gateway import INPUT_COUNTS, BusAddress, TISGatewayClient, parse_bus_address
+
+_DISCOVERY_PASSES = 3
+_DISCOVERY_TIMEOUT = 2.0
+_OUTPUT_SCAN_BATCH_SIZE = 4
+_OUTPUT_SCAN_TIMEOUT = 2.4
+_SELECTED_MODULES = "discovered_modules"
+_RESCAN = "rescan"
+
+
+def _addresses(user_input: dict[str, Any]) -> list[BusAddress]:
+    manual = user_input.get(CONF_MODULE_ADDRESSES, "").replace(",", " ").split()
+    selected = user_input.get(_SELECTED_MODULES, ())
+    return list(dict.fromkeys(parse_bus_address(value) for value in (*selected, *manual)))
+
+
+def _configured_modules(entry: TISConfigEntry | None) -> dict[BusAddress, Module]:
+    if entry is None:
+        return {}
+    modules = (Module(**data) for data in entry.data[CONF_MODULES])
+    return {module.address: module for module in modules}
+
+
+class TISConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Configure the gateway and add modules by discovery or bus address."""
+
+    VERSION = 1
+
+    _setup_host: str | None = None
+    _discovery_host: str | None = None
+    _discovered: dict[BusAddress, DiscoveredDevice] | None = None
+    _discovered_outputs: set[BusAddress] | None = None
+    _scan_task: asyncio.Task[None] | None = None
+    _scan_failed = False
+    _previous_selection: dict[str, Any] | None = None
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> TISOptionsFlow:
+        return TISOptionsFlow()
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors = {}
+        placeholders = {"port": str(DEFAULT_PORT)}
+        if user_input is not None:
+            try:
+                host = str(IPv4Address(user_input[CONF_HOST].strip()))
+            except ValueError:
+                errors[CONF_HOST] = "invalid_host"
+            try:
+                addresses = _addresses(user_input)
+            except ValueError:
+                errors[CONF_MODULE_ADDRESSES] = "invalid_addresses"
+
+            if not errors:
+                await self.async_set_unique_id(DOMAIN)
+                self._abort_if_unique_id_configured()
+                if not addresses:
+                    self._setup_host = host
+                    return await self.async_step_select_modules()
+
+                result = await self._save_modules(host, None, addresses, errors, placeholders)
+                if result is not None:
+                    return result
+
+        return self.async_show_form(
+            step_id="user",
+            data_schema=self.add_suggested_values_to_schema(
+                probatio.Schema({
+                    probatio.Required(CONF_HOST): TextSelector(),
+                    probatio.Optional(CONF_MODULE_ADDRESSES): TextSelector(),
+                }),
+                user_input,
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return await self.async_step_reconfigure_menu()
+
+    async def async_step_reconfigure_menu(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        return self.async_show_menu(
+            step_id="reconfigure_menu",
+            menu_options={
+                "select_modules": "Add modules",
+                "add_by_address": "Add by address",
+                "gateway_address": "Change gateway address",
+            },
+        )
+
+    async def async_step_gateway_address(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        entry = self._get_reconfigure_entry()
+        errors = {}
+        if user_input is not None:
+            try:
+                host = str(IPv4Address(user_input[CONF_HOST].strip()))
+            except ValueError:
+                errors[CONF_HOST] = "invalid_host"
+            else:
+                return self.async_update_reload_and_abort(entry, data_updates={CONF_HOST: host})
+
+        return self.async_show_form(
+            step_id="gateway_address",
+            data_schema=self.add_suggested_values_to_schema(
+                probatio.Schema({probatio.Required(CONF_HOST): TextSelector()}),
+                user_input or dict(entry.data),
+            ),
+            errors=errors,
+        )
+
+    async def async_step_add_by_address(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Add known modules without waiting for a discovery scan."""
+        entry = self._get_reconfigure_entry()
+        errors = {}
+        placeholders = {"port": str(DEFAULT_PORT)}
+        if user_input is not None:
+            try:
+                addresses = _addresses(user_input)
+            except ValueError:
+                errors[CONF_MODULE_ADDRESSES] = "invalid_addresses"
+            else:
+                result = await self._save_modules(entry.data[CONF_HOST], entry, addresses, errors, placeholders)
+                if result is not None:
+                    return result
+
+        return self.async_show_form(
+            step_id="add_by_address",
+            data_schema=self.add_suggested_values_to_schema(
+                probatio.Schema({probatio.Required(CONF_MODULE_ADDRESSES): TextSelector()}),
+                user_input,
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def async_step_select_modules(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Show discovered modules and one manual address field."""
+        entry = self._get_reconfigure_entry() if self.source == SOURCE_RECONFIGURE else None
+        host = entry.data[CONF_HOST] if entry is not None else self._setup_host
+        if host is None:
+            return await self.async_step_user()
+        if host != self._discovery_host:
+            self._discovery_host = host
+            self._discovered = None
+            self._discovered_outputs = None
+
+        if self._discovered is None or (user_input and user_input.get(_RESCAN)):
+            self._previous_selection = user_input
+            return await self.async_step_scan_modules()
+
+        choices = self._module_choices(_configured_modules(entry))
+        errors = {"base": "cannot_discover"} if self._scan_failed else {}
+        placeholders = {"port": str(DEFAULT_PORT)}
+        if user_input is not None:
+            errors = {}
+            if not set(user_input.get(_SELECTED_MODULES, ())) <= {choice["value"] for choice in choices}:
+                errors[_SELECTED_MODULES] = "invalid_module_selection"
+            try:
+                addresses = _addresses(user_input)
+            except ValueError:
+                errors[CONF_MODULE_ADDRESSES] = "invalid_addresses"
+            if not errors:
+                result = await self._save_modules(host, entry, addresses, errors, placeholders)
+                if result is not None:
+                    return result
+
+        schema: dict[Any, Any] = {}
+        if choices:
+            schema[probatio.Optional(_SELECTED_MODULES)] = SelectSelector(
+                SelectSelectorConfig(options=choices, multiple=True),
+            )
+        schema[probatio.Optional(CONF_MODULE_ADDRESSES)] = TextSelector()
+        schema[probatio.Optional(_RESCAN, default=False)] = BooleanSelector()
+        suggested = {**(user_input or self._previous_selection or {}), _RESCAN: False}
+        return self.async_show_form(
+            step_id="select_modules",
+            data_schema=self.add_suggested_values_to_schema(probatio.Schema(schema), suggested),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def async_step_scan_modules(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Report progress while looking up module identities and output levels."""
+        if self._scan_task is None:
+            entry = self._get_reconfigure_entry() if self.source == SOURCE_RECONFIGURE else None
+            host = entry.data[CONF_HOST] if entry is not None else self._setup_host
+            if host is None:
+                return await self.async_step_user()
+            self._scan_failed = False
+            self._scan_task = self.hass.async_create_background_task(
+                self._discover(host, entry), "TIS module discovery", eager_start=False,
+            )
+
+        if not self._scan_task.done():
+            return self.async_show_progress(
+                step_id="scan_modules",
+                progress_action="discover_modules",
+                progress_task=self._scan_task,
+            )
+
+        try:
+            self._scan_task.result()
+        except OSError:
+            self._scan_failed = True
+        finally:
+            self._scan_task = None
+        return self.async_show_progress_done(next_step_id="select_modules")
+
+    @asynccontextmanager
+    async def _gateway(self, host: str, entry: TISConfigEntry | None) -> AsyncIterator[TISGatewayClient]:
+        if entry is None:
+            async with TISGatewayClient(host) as gateway:
+                yield gateway
+        elif entry.state is ConfigEntryState.LOADED and entry.data[CONF_HOST] == host:
+            async with entry.runtime_data.async_gateway() as gateway:
+                yield gateway
+        else:
+            raise OSError("The configured TIS gateway is not running")
+
+    async def _discover(self, host: str, entry: TISConfigEntry | None) -> None:
+        discovered = self._discovered if self._discovered is not None else {}
+        discovered_outputs = self._discovered_outputs if self._discovered_outputs is not None else set()
+        self._discovered = discovered
+        self._discovered_outputs = discovered_outputs
+
+        for _ in range(_DISCOVERY_PASSES):
+            async with self._gateway(host, entry) as gateway:
+                devices = await gateway.discover(timeout=_DISCOVERY_TIMEOUT)
+            for device in devices:
+                previous = discovered.get(device.address)
+                if not device.name and previous is not None:
+                    device = replace(device, name=previous.name)
+                discovered[device.address] = device
+
+        # Some relays answer directed status requests while ignoring bus-wide discovery.
+        configured = _configured_modules(entry)
+        known_outputs = {address for address, module in configured.items() if module.output_count}
+        subnets = sorted({subnet for subnet, _ in discovered.keys() | configured.keys()} or {1})
+        addresses = ((subnet, device) for subnet in subnets for device in range(1, 255))
+        batches = list(batched(addresses, _OUTPUT_SCAN_BATCH_SIZE))
+        for index, batch in enumerate(batches, 1):
+            candidates = [address for address in batch if address not in known_outputs]
+            if candidates:
+                responding = await self._scan_outputs(host, entry, candidates, discovered, discovered_outputs)
+                if responding or known_outputs.intersection(batch):
+                    # Follow up individually where another relay may have masked a reply.
+                    for address in candidates:
+                        if address not in responding:
+                            await self._scan_outputs(host, entry, [address], discovered, discovered_outputs)
+            self.async_update_progress(index / len(batches))
+
+    async def _scan_outputs(
+        self,
+        host: str,
+        entry: TISConfigEntry | None,
+        addresses: list[BusAddress],
+        discovered: dict[BusAddress, DiscoveredDevice],
+        discovered_outputs: set[BusAddress],
+    ) -> set[BusAddress]:
+        responding = set()
+        async with self._gateway(host, entry) as gateway:
+            readings = await gateway.read_outputs(addresses, _OUTPUT_SCAN_TIMEOUT)
+            for address, levels in readings.items():
+                if not levels:
+                    continue
+                device_type = gateway.device_type_at(address)
+                if device_type is None:
+                    continue
+                previous = discovered.get(address)
+                discovered[address] = DiscoveredDevice(
+                    *address, device_type, previous.name if previous is not None else "",
+                )
+                discovered_outputs.add(address)
+                responding.add(address)
+        return responding
+
+    def _module_choices(self, configured: dict[BusAddress, Module]) -> list[SelectOptionDict]:
+        choices = []
+        discovered = self._discovered or {}
+        confirmed_outputs = self._discovered_outputs or set()
+        for address in sorted(discovered.keys() | configured.keys()):
+            device = discovered.get(address)
+            module = configured.get(address)
+            configured_inputs = module.input_count if module is not None else 0
+            configured_outputs = module.output_count if module is not None else 0
+            inputs = configured_inputs or (device is not None and device.device_type.code in INPUT_COUNTS)
+            outputs = configured_outputs or address in confirmed_outputs or (
+                device is not None and device.device_type.category in (Category.RELAY, Category.DIMMER)
+            )
+            if not inputs and not outputs:
+                continue
+
+            kinds = "Input and output" if inputs and outputs else "Input" if inputs else "Output"
+            if module is not None and (not inputs or configured_inputs) and (not outputs or configured_outputs):
+                kinds = f"{kinds}, already added"
+            value = f"{address[0]}.{address[1]}"
+            name = (module.name if module is not None else None) or (device.name if device is not None else None)
+            model = device.device_type.model if device is not None else module.model or "TIS module"
+            details = f"{model}, {value}" if name else value
+            choices.append(SelectOptionDict(
+                value=value, label=f"{name or model} ({details}) — {kinds}",
+            ))
+        return choices
+
+    async def _save_modules(
+        self,
+        host: str,
+        entry: TISConfigEntry | None,
+        addresses: list[BusAddress],
+        errors: dict[str, str],
+        placeholders: dict[str, str],
+    ) -> ConfigFlowResult | None:
+        if not addresses:
+            errors["base"] = "no_modules"
+            return None
+        try:
+            modules, missing = await self._probe(host, entry, addresses)
+        except OSError:
+            errors["base"] = "cannot_connect"
+            return None
+        if missing:
+            errors["base"] = "no_channel_status"
+            placeholders["addresses"] = ", ".join(missing)
+            return None
+        if entry is not None and entry.data[CONF_HOST] != host:
+            errors["base"] = "gateway_changed"
+            return None
+
+        # Another flow may have added modules while status requests were in flight.
+        configured = _configured_modules(entry)
+        changed = False
+        for module in modules:
+            previous = configured.get(module.address)
+            if previous is None:
+                configured[module.address] = module
+                changed = True
+                continue
+            if previous.model is not None and previous.model != module.model:
+                errors["base"] = "module_changed"
+                placeholders["address"] = module.address_text
+                return None
+            if (module.input_count and not previous.input_count) or (module.output_count and not previous.output_count):
+                configured[module.address] = replace(
+                    previous,
+                    input_count=previous.input_count or module.input_count,
+                    output_count=previous.output_count or module.output_count,
+                    name=previous.name or module.name,
+                    model=previous.model or module.model,
+                )
+                changed = True
+        if not changed:
+            errors["base"] = "no_new_modules"
+            return None
+
+        inventory = [asdict(module) for module in configured.values()]
+        if entry is not None:
+            return self.async_update_reload_and_abort(
+                entry, data_updates={CONF_MODULES: inventory}, reason="modules_added",
+            )
+        return self.async_create_entry(title="TIS Gateway", data={CONF_HOST: host, CONF_MODULES: inventory})
+
+    async def _probe(
+        self, host: str, entry: TISConfigEntry | None, addresses: list[BusAddress],
+    ) -> tuple[list[Module], list[str]]:
+        """Verify selected modules individually so their status replies do not compete."""
+        configured = _configured_modules(entry)
+        discovered = self._discovered
+        modules = []
+        missing = []
+        for address in addresses:
+            previous = configured.get(address)
+            device = discovered.get(address) if discovered is not None else None
+            input_supported = device is None or device.device_type.code in INPUT_COUNTS
+            input_addresses = [address] if input_supported and (previous is None or not previous.input_count) else []
+            output_addresses = [address] if previous is None or not previous.output_count else []
+            if not input_addresses and not output_addresses:
+                continue
+
+            async with self._gateway(host, entry) as gateway:
+                inputs, outputs = await asyncio.gather(
+                    gateway.read_inputs(input_addresses, READ_TIMEOUT),
+                    gateway.read_outputs(output_addresses, READ_TIMEOUT),
+                )
+                input_count = len(inputs.get(address) or ())
+                output_count = len(outputs.get(address) or ())
+                if not input_count and not output_count:
+                    if previous is None:
+                        missing.append(f"{address[0]}.{address[1]}")
+                    continue
+
+                device_type = gateway.device_type_at(address)
+                if discovered is None:
+                    discovered = {item.address: item for item in await gateway.discover()}
+                    device = discovered.get(address)
+                modules.append(Module(
+                    *address,
+                    input_count=input_count,
+                    output_count=output_count,
+                    name=(device.name or None) if device is not None else None,
+                    model=device_type.model if device_type is not None else None,
+                ))
+        return modules, missing
+
+
+class TISOptionsFlow(OptionsFlowWithReload):
+    """Choose which confirmed relay channels Home Assistant can write."""
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        entry = self.config_entry
+        coordinator = entry.runtime_data if entry.state is ConfigEntryState.LOADED else None
+        approved = entry.options.get(CONF_WRITABLE_RELAYS, ())
+        choices = []
+        for data in entry.data[CONF_MODULES]:
+            module = Module(**data)
+            can_enable = coordinator is not None and coordinator.is_relay_module(module)
+            name = module.name or module.model or "TIS Module"
+            for channel in module.output_channels():
+                key = module.relay_key(channel)
+                if can_enable or key in approved:
+                    choices.append(SelectOptionDict(
+                        value=key,
+                        label=f"{name} ({module.address_text}) — channel {channel}",
+                    ))
+
+        if not choices:
+            return self.async_abort(reason="no_relay_outputs")
+
+        errors = {}
+        if user_input is not None:
+            selected = list(dict.fromkeys(user_input.get(CONF_WRITABLE_RELAYS, ())))
+            if set(selected) <= {choice["value"] for choice in choices}:
+                return self.async_create_entry(data={**entry.options, CONF_WRITABLE_RELAYS: selected})
+            errors[CONF_WRITABLE_RELAYS] = "invalid_relay_channels"
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                probatio.Schema({
+                    probatio.Optional(CONF_WRITABLE_RELAYS): SelectSelector(
+                        SelectSelectorConfig(options=choices, multiple=True),
+                    )
+                }),
+                {CONF_WRITABLE_RELAYS: list(approved)} if user_input is None else user_input,
+            ),
+            errors=errors,
+        )
