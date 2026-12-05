@@ -1,11 +1,11 @@
 """Read-only output level entities."""
 
-from homeassistant.components.sensor import SensorEntity
-from homeassistant.const import PERCENTAGE
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
+from homeassistant.const import PERCENTAGE, STATE_OFF, STATE_ON
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .coordinator import Module, TISConfigEntry, TISCoordinator
+from .coordinator import RELAY_MODELS, Module, TISConfigEntry, TISCoordinator
 from .entity import TISChannelEntity
 
 
@@ -21,14 +21,38 @@ async def async_setup_entry(
 
 
 class TISOutputLevel(TISChannelEntity[int], SensorEntity):
-    """Report the module's output level as a percentage."""
+    """Report the channel's output as a relay state or percentage."""
 
     _attr_native_unit_of_measurement = PERCENTAGE
     _attr_translation_key = "output_level"
 
     def __init__(self, coordinator: TISCoordinator, module: Module, channel: int) -> None:
         super().__init__(coordinator, module, channel, "output", lambda data: data.outputs)
+        self._module = module
+        self._channel = channel
+        self._is_relay = module.model in RELAY_MODELS
+        if self._is_relay:
+            self._attr_device_class = SensorDeviceClass.ENUM
+            self._attr_native_unit_of_measurement = None
+            self._attr_options = [STATE_ON, STATE_OFF]
+            self._attr_translation_key = "relay_output"
 
     @property
-    def native_value(self) -> int | None:
-        return self.channel_value
+    def native_value(self) -> int | str | None:
+        level = self.channel_value
+        if level is None or not self._is_relay:
+            return level
+        return STATE_ON if level > 0 else STATE_OFF
+
+    @property
+    def extra_state_attributes(self) -> dict[str, bool] | None:
+        if self._is_relay:
+            return {"writable": (
+                self.coordinator.relay_is_approved(self._module, self._channel)
+                and self.coordinator.is_relay_module(self._module)
+            )}
+        return None
+
+    async def async_set_relay(self, state: str) -> None:
+        """Set the approved relay and publish its confirmed state."""
+        await self.coordinator.async_set_relay(self._address, self._channel, state == STATE_ON)

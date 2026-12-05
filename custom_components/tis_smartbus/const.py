@@ -10,6 +10,7 @@ CONF_MODULE_ADDRESSES = "module_addresses"
 CONF_READ_TIMEOUT = "read_timeout"
 CONF_STALE_AFTER = "stale_after"
 CONF_WRITABLE_RELAYS = "writable_relays"
+SERVICE_SET_RELAY = "set_relay"
 
 POLL_INTERVAL = timedelta(seconds=5)
 READ_TIMEOUT = 5.0

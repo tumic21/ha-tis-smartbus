@@ -81,11 +81,33 @@
     "sensor": {
       "output_level": {
         "name": "Output {channel} level"
+      },
+      "relay_output": {
+        "name": "Relay {channel}",
+        "state": {
+          "on": "On",
+          "off": "Off"
+        }
       }
-    },
-    "switch": {
-      "relay": {
-        "name": "Relay {channel}"
+    }
+  },
+  "services": {
+    "set_relay": {
+      "name": "Set relay",
+      "description": "Turn an output relay on or off. The channel must be selected in Writable relay channels.",
+      "fields": {
+        "state": {
+          "name": "State",
+          "description": "The requested relay state."
+        }
+      }
+    }
+  },
+  "selector": {
+    "relay_state": {
+      "options": {
+        "on": "On",
+        "off": "Off"
       }
     }
   },

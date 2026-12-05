@@ -1,5 +1,7 @@
 """Exercise setup, polling, discovery, and relay control with a mocked gateway."""
 
+from asyncio import gather
+from dataclasses import replace
 from tempfile import TemporaryDirectory
 from types import MappingProxyType, SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -13,12 +15,16 @@ from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlowResult,
 )
-from homeassistant.const import CONF_HOST
+from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.const import CONF_HOST, PERCENTAGE
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import device_registry, entity_registry
+from homeassistant.helpers.storage import Store
 from tis_smartbus import Category, DiscoveredDevice
 
+from custom_components.tis_smartbus import async_migrate_entry, async_setup
 from custom_components.tis_smartbus.binary_sensor import TISInput
 from custom_components.tis_smartbus.config_flow import TISConfigFlow, TISOptionsFlow
 from custom_components.tis_smartbus.const import (
@@ -28,17 +34,19 @@ from custom_components.tis_smartbus.const import (
     CONF_STALE_AFTER,
     CONF_WRITABLE_RELAYS,
     DOMAIN,
+    SERVICE_SET_RELAY,
     STALE_AFTER,
 )
 from custom_components.tis_smartbus.coordinator import TISCoordinator
 from custom_components.tis_smartbus.gateway import TISGatewayClient
+from custom_components.tis_smartbus.sensor import TISOutputLevel
 
 HOST = "192.0.2.1"
 NEW_HOST = "192.0.2.2"
 INPUT = (1, 2)
 RELAY = (1, 3)
 RELAY_KEY = "1.3:1"
-RELAY_MODEL = "Test relay"
+RELAY_MODEL = "VLC-12CH-10A"
 
 
 class SmartBusTests(IsolatedAsyncioTestCase):
@@ -88,6 +96,17 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         flow.flow_id = "config-flow"
         flow.context = {"source": source, "entry_id": self.entry.entry_id}
         return flow
+
+    async def async_load_registries(self) -> None:
+        device_registry.async_setup(self.hass)
+        with patch.object(Store, "async_load", return_value=None):
+            await gather(
+                self.hass.config_entries.async_initialize(),
+                device_registry.async_load(self.hass),
+                entity_registry.async_load(self.hass),
+            )
+        with patch.object(self.hass.config_entries, "async_setup", return_value=True):
+            await self.hass.config_entries.async_add(self.entry)
 
     async def test_gateway_change_requires_reapproval(self) -> None:
         with patch.object(self.hass.config_entries, "async_setup", return_value=True):
@@ -139,6 +158,56 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             self.assertEqual(self.coordinator.data.outputs[RELAY].values, (level,))
         self.assertEqual(listener.call_count, 2)
         self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
+
+    async def test_relay_action_targets_the_same_sensor_after_permission_changes(self) -> None:
+        await self.async_load_registries()
+        await self.coordinator.async_config_entry_first_refresh()
+        relay = TISOutputLevel(self.coordinator, self.coordinator.modules[1], 1)
+        relay.hass = self.hass
+        relay.entity_id = "sensor.relay_1"
+        relay_unique_id = relay.unique_id
+        self.assertEqual(relay.device_class, SensorDeviceClass.ENUM)
+        self.assertIsNone(relay.native_unit_of_measurement)
+        self.assertEqual(relay.native_value, "off")
+        self.assertEqual(relay.extra_state_attributes, {"writable": True})
+
+        dimmer_module = replace(self.coordinator.modules[1], model="DIM-6CH-2A")
+        dimmer = TISOutputLevel(self.coordinator, dimmer_module, 1)
+        self.assertEqual(dimmer.native_unit_of_measurement, PERCENTAGE)
+        self.assertEqual(dimmer.native_value, 0)
+
+        self.gateway.write_output_and_read_levels.return_value = [100]
+        with patch("homeassistant.helpers.service._get_platform_entities", return_value={relay.entity_id: relay}):
+            await async_setup(self.hass, {})
+        target = {"entity_id": relay.entity_id}
+        await self.hass.services.async_call(
+            DOMAIN, SERVICE_SET_RELAY, {"state": "on"}, target=target, blocking=True,
+        )
+        self.assertEqual(relay.native_value, "on")
+
+        self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, CONF_WRITABLE_RELAYS: []})
+        with self.assertRaises(ServiceValidationError):
+            await self.hass.services.async_call(
+                DOMAIN, SERVICE_SET_RELAY, {"state": "off"}, target=target, blocking=True,
+            )
+        self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 5.0)
+        self.assertEqual(relay.native_value, "on")
+        self.assertEqual(relay.unique_id, relay_unique_id)
+        self.assertEqual(relay.extra_state_attributes, {"writable": False})
+
+    async def test_migration_preserves_sensor_id_and_transfers_legacy_relay_name(self) -> None:
+        await self.async_load_registries()
+        registry = entity_registry.async_get(self.hass)
+        module_id = f"{self.entry.entry_id}:1.3"
+        sensor = registry.async_get_or_create("sensor", DOMAIN, f"{module_id}:output:1", config_entry=self.entry)
+        switch = registry.async_get_or_create("switch", DOMAIN, f"{module_id}:relay:1", config_entry=self.entry)
+        registry.async_update_entity(switch.entity_id, name="Kitchen lights")
+
+        self.assertTrue(await async_migrate_entry(self.hass, self.entry))
+        self.assertEqual(self.entry.minor_version, 2)
+        self.assertIsNone(registry.async_get(switch.entity_id))
+        self.assertEqual(registry.async_get(sensor.entity_id).name, "Kitchen lights")
+        self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [RELAY_KEY])
 
     async def test_timing_options_are_available_without_writable_relays(self) -> None:
         entries = self.hass.config_entries

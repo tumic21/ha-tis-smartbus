@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from importlib.resources import files
+import json
 import logging
 from time import monotonic
 
@@ -15,7 +17,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from tis_smartbus import DEFAULT_PORT, Category
+from tis_smartbus import DEFAULT_PORT, Category, lookup
 
 from .const import (
     CONF_MODULES,
@@ -32,6 +34,13 @@ from .gateway import MAX_OUTPUT_CHANNEL, BusAddress, TISGatewayClient
 
 
 _LOGGER = logging.getLogger(__name__)
+
+# Stored module models let output sensors keep their type while a module is offline.
+_DEVICE_TYPES = json.loads(files("tis_smartbus").joinpath("device_types.json").read_text(encoding="utf-8"))
+RELAY_MODELS = frozenset(
+    device.model for device in (lookup(int(code, 16)) for code in _DEVICE_TYPES)
+    if device.category == Category.RELAY
+)
 
 type TISConfigEntry = ConfigEntry[TISCoordinator]
 
@@ -196,12 +205,6 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             and channel in module.output_channels()
             and module.relay_key(channel) in self._entry.options.get(CONF_WRITABLE_RELAYS, ())
         )
-
-    def approved_relays(self) -> Iterator[tuple[Module, int]]:
-        for module in self.modules:
-            for channel in module.output_channels():
-                if self.relay_is_approved(module, channel):
-                    yield module, channel
 
     def is_relay_module(self, module: Module) -> bool:
         device_type = self._gateway.device_type_at(module.address)

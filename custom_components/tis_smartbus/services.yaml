@@ -1,0 +1,15 @@
+set_relay:
+  target:
+    entity:
+      integration: tis_smartbus
+      domain: sensor
+      device_class: enum
+  fields:
+    state:
+      required: true
+      selector:
+        select:
+          options:
+            - "on"
+            - "off"
+          translation_key: relay_state

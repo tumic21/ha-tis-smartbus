@@ -6,13 +6,58 @@ from asyncio import CancelledError
 from importlib import import_module
 from typing import TYPE_CHECKING
 
+from .const import DOMAIN, SERVICE_SET_RELAY
+
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.typing import ConfigType
 
     from .coordinator import TISConfigEntry
 
 
-PLATFORMS = ("binary_sensor", "sensor", "switch")
+PLATFORMS = ("binary_sensor", "sensor")
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the relay action for TIS output sensors."""
+    import probatio
+    from homeassistant.const import STATE_OFF, STATE_ON
+    from homeassistant.helpers import service
+
+    service.async_register_platform_entity_service(
+        hass,
+        DOMAIN,
+        SERVICE_SET_RELAY,
+        entity_domain="sensor",
+        entity_device_classes=("enum",),
+        schema={probatio.Required("state"): probatio.In((STATE_ON, STATE_OFF))},
+        func="async_set_relay",
+    )
+    return True
+
+
+async def async_migrate_entry(hass: HomeAssistant, entry: TISConfigEntry) -> bool:
+    """Retire legacy switch entities in favor of each channel's existing sensor."""
+    from homeassistant.helpers import entity_registry
+
+    if entry.version != 1:
+        return False
+    if entry.minor_version < 2:
+        registry = entity_registry.async_get(hass)
+        for legacy in entity_registry.async_entries_for_config_entry(registry, entry.entry_id):
+            if legacy.platform != DOMAIN or legacy.domain != "switch":
+                continue
+            module_id, separator, channel = legacy.unique_id.rpartition(":relay:")
+            if not separator:
+                continue
+            sensor_id = registry.async_get_entity_id("sensor", DOMAIN, f"{module_id}:output:{channel}")
+            if legacy.name is not None and sensor_id is not None:
+                sensor = registry.async_get(sensor_id)
+                if sensor is not None and sensor.name is None:
+                    registry.async_update_entity(sensor_id, name=legacy.name)
+            registry.async_remove(legacy.entity_id)
+        hass.config_entries.async_update_entry(entry, minor_version=2)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: TISConfigEntry) -> bool:

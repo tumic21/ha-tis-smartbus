@@ -72,6 +72,7 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
     """Configure the gateway and add modules by discovery or bus address."""
 
     VERSION = 1
+    MINOR_VERSION = 2
 
     _setup_host: str | None = None
     _discovery_host: str | None = None
