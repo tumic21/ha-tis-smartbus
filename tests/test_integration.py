@@ -1,0 +1,248 @@
+"""Exercise setup, polling, discovery, and relay control with a mocked gateway."""
+
+from tempfile import TemporaryDirectory
+from types import MappingProxyType, SimpleNamespace
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import Mock, create_autospec, patch
+
+from homeassistant.config_entries import (
+    SOURCE_RECONFIGURE,
+    SOURCE_USER,
+    ConfigEntries,
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlowResult,
+)
+from homeassistant.const import CONF_HOST
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError
+from tis_smartbus import Category, DiscoveredDevice
+
+from custom_components.tis_smartbus.config_flow import TISConfigFlow, TISOptionsFlow
+from custom_components.tis_smartbus.const import (
+    CONF_MODULES,
+    CONF_MODULE_ADDRESSES,
+    CONF_WRITABLE_RELAYS,
+    DOMAIN,
+    STALE_AFTER,
+)
+from custom_components.tis_smartbus.coordinator import TISCoordinator
+from custom_components.tis_smartbus.gateway import TISGatewayClient
+
+HOST = "192.0.2.1"
+NEW_HOST = "192.0.2.2"
+INPUT = (1, 2)
+RELAY = (1, 3)
+RELAY_KEY = "1.3:1"
+RELAY_MODEL = "Test relay"
+
+
+class SmartBusTests(IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        config_dir = self.enterContext(TemporaryDirectory())
+        self.hass = HomeAssistant(config_dir)
+        self.hass.config_entries = ConfigEntries(self.hass, {})
+        self.gateway = create_autospec(TISGatewayClient, instance=True)
+        self.gateway.__aenter__.return_value = self.gateway
+        self.gateway.read_inputs.return_value = {INPUT: ["closed"]}
+        self.gateway.read_outputs.return_value = {RELAY: [0]}
+        self.gateway.device_type_at.return_value = SimpleNamespace(
+            category=Category.RELAY, code=0, model=RELAY_MODEL,
+        )
+        self.entry = ConfigEntry(
+            data={
+                CONF_HOST: HOST,
+                CONF_MODULES: [
+                    {"subnet": INPUT[0], "device": INPUT[1], "input_count": 1, "output_count": 0},
+                    {
+                        "subnet": RELAY[0], "device": RELAY[1], "input_count": 0,
+                        "output_count": 1, "model": RELAY_MODEL,
+                    },
+                ],
+            },
+            discovery_keys=MappingProxyType({}),
+            domain=DOMAIN,
+            minor_version=1,
+            options={CONF_WRITABLE_RELAYS: [RELAY_KEY], "other_option": True},
+            source=SOURCE_USER,
+            state=ConfigEntryState.SETUP_IN_PROGRESS,
+            subentries_data=None,
+            title="TIS Gateway",
+            unique_id=DOMAIN,
+            version=1,
+        )
+        self.enterContext(patch(
+            "custom_components.tis_smartbus.coordinator.TISGatewayClient", return_value=self.gateway,
+        ))
+        self.coordinator = TISCoordinator(self.hass, self.entry)
+        self.addAsyncCleanup(self.coordinator.async_shutdown)
+
+    def config_flow(self, source: str = SOURCE_USER) -> TISConfigFlow:
+        flow = TISConfigFlow()
+        flow.hass = self.hass
+        flow.handler = DOMAIN
+        flow.flow_id = "config-flow"
+        flow.context = {"source": source, "entry_id": self.entry.entry_id}
+        return flow
+
+    async def test_gateway_change_requires_reapproval(self) -> None:
+        with patch.object(self.hass.config_entries, "async_setup", return_value=True):
+            await self.hass.config_entries.async_add(self.entry)
+        options_flow = TISOptionsFlow()
+        options_flow.hass = self.hass
+        options_flow.handler = self.entry.entry_id
+        options_flow.flow_id = "options-flow"
+        self.assertEqual((await options_flow.async_step_init())["type"], FlowResultType.FORM)
+
+        flow = self.config_flow(SOURCE_RECONFIGURE)
+        entry_id = self.entry.entry_id
+        modules = self.entry.data[CONF_MODULES]
+        with patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry:
+            await flow.async_step_gateway_address({CONF_HOST: HOST})
+            self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [RELAY_KEY])
+            reload_entry.assert_not_called()
+
+            result = await flow.async_step_gateway_address({CONF_HOST: NEW_HOST})
+            self.assertEqual(result["reason"], "gateway_address_updated")
+            reload_entry.assert_called_once_with(entry_id)
+
+        self.assertEqual(self.entry.entry_id, entry_id)
+        self.assertEqual(self.entry.data[CONF_HOST], NEW_HOST)
+        self.assertEqual(self.entry.data[CONF_MODULES], modules)
+        self.assertEqual(self.entry.options, {CONF_WRITABLE_RELAYS: [], "other_option": True})
+        result = await options_flow.async_step_init({CONF_WRITABLE_RELAYS: [RELAY_KEY]})
+        self.assertEqual(result["reason"], "gateway_changed")
+
+        new_coordinator = TISCoordinator(self.hass, self.entry)
+        self.addAsyncCleanup(new_coordinator.async_shutdown)
+        self.assertTrue(new_coordinator.is_relay_module(new_coordinator.modules[1]))
+        with self.assertRaises(ServiceValidationError):
+            await new_coordinator.async_set_relay(RELAY, 1, True)
+        self.gateway.write_output_and_read_levels.assert_not_awaited()
+
+    async def test_relay_commands_preserve_poll_schedule(self) -> None:
+        await self.coordinator.async_config_entry_first_refresh()
+        listener = Mock()
+        self.addCleanup(self.coordinator.async_add_listener(listener))
+        scheduled_poll = self.coordinator._unsub_refresh
+        self.assertIsNotNone(scheduled_poll)
+        self.gateway.read_outputs.side_effect = [{RELAY: [0]}, {RELAY: [100]}]
+        self.gateway.write_output_and_read_levels.side_effect = [[100], [0]]
+
+        for on, level in ((True, 100), (False, 0)):
+            await self.coordinator.async_set_relay(RELAY, 1, on)
+            self.assertIs(self.coordinator._unsub_refresh, scheduled_poll)
+            self.assertEqual(self.coordinator.data.outputs[RELAY].values, (level,))
+        self.assertEqual(listener.call_count, 2)
+        self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
+
+    async def test_silent_bus_defers_setup(self) -> None:
+        self.gateway.read_inputs.return_value = {INPUT: None}
+        self.gateway.read_outputs.return_value = {RELAY: None}
+        with self.assertRaises(ConfigEntryNotReady) as error:
+            await self.coordinator.async_config_entry_first_refresh()
+        self.assertIn("No module status replies", str(error.exception.__cause__))
+
+    async def test_can_add_a_module_while_gateway_setup_retries(self) -> None:
+        self.entry._async_set_state(self.hass, ConfigEntryState.SETUP_RETRY, None)
+        with patch.object(self.hass.config_entries, "async_setup", return_value=True):
+            await self.hass.config_entries.async_add(self.entry)
+        self.gateway.read_inputs.return_value = {(1, 7): None}
+        self.gateway.read_outputs.return_value = {(1, 7): [0]}
+        self.gateway.discover.return_value = []
+        flow = self.config_flow(SOURCE_RECONFIGURE)
+
+        with (
+            patch("custom_components.tis_smartbus.config_flow.TISGatewayClient", return_value=self.gateway),
+            patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry,
+        ):
+            result = await flow.async_step_add_by_address({CONF_MODULE_ADDRESSES: "1.7"})
+
+        self.assertEqual(result["reason"], "modules_added")
+        self.assertEqual(self.entry.data[CONF_MODULES][-1]["device"], 7)
+        reload_entry.assert_called_once_with(self.entry.entry_id)
+
+    async def test_sustained_silence_fails_poll_until_status_recovers(self) -> None:
+        with patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock:
+            await self.coordinator.async_config_entry_first_refresh()
+            self.gateway.read_inputs.return_value = {INPUT: None}
+            self.gateway.read_outputs.return_value = {RELAY: None}
+            clock.return_value = 101
+            await self.coordinator.async_refresh()
+            self.assertTrue(self.coordinator.last_update_success)
+
+            clock.return_value = 100 + STALE_AFTER
+            with self.assertLogs("custom_components.tis_smartbus.coordinator", level="ERROR") as logs:
+                await self.coordinator.async_refresh()
+            self.assertFalse(self.coordinator.last_update_success)
+            self.assertIn("No module status replies", logs.output[0])
+
+            self.gateway.read_outputs.return_value = {RELAY: [100]}
+            await self.coordinator.async_refresh()
+            self.assertTrue(self.coordinator.last_update_success)
+            self.assertEqual(self.coordinator.data.inputs[INPUT].observed_since, 100)
+            self.assertEqual(self.coordinator.data.outputs[RELAY].values, (100,))
+
+    async def test_partial_timeouts_preserve_other_channels(self) -> None:
+        with patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock:
+            await self.coordinator.async_config_entry_first_refresh()
+            self.gateway.read_inputs.return_value = {INPUT: None}
+            self.gateway.read_outputs.return_value = {RELAY: [100]}
+            clock.return_value = 100 + STALE_AFTER + 1
+            await self.coordinator.async_refresh()
+
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertEqual(self.coordinator.data.inputs[INPUT].observed_since, 100)
+        self.assertEqual(self.coordinator.data.outputs[RELAY].values, (100,))
+
+    async def test_unconfirmed_relay_write_is_sent_once(self) -> None:
+        await self.coordinator.async_config_entry_first_refresh()
+        self.gateway.write_output_and_read_levels.return_value = None
+        with self.assertRaises(HomeAssistantError) as error:
+            await self.coordinator.async_set_relay(RELAY, 1, True)
+        self.assertEqual(error.exception.translation_key, "relay_unconfirmed")
+        self.gateway.write_output_and_read_levels.assert_awaited_once()
+        self.assertNotIn(RELAY, self.coordinator.data.outputs)
+        self.assertEqual(self.coordinator.data.inputs[INPUT].values, ("closed",))
+
+    async def test_discovery_rescan_and_opt_in_deep_scan(self) -> None:
+        self.enterContext(patch(
+            "custom_components.tis_smartbus.config_flow.TISGatewayClient", return_value=self.gateway,
+        ))
+        flow = self.config_flow()
+        self.gateway.discover.return_value = [
+            DiscoveredDevice(*RELAY, self.gateway.device_type_at.return_value, "Broadcast relay"),
+        ]
+        result = await flow.async_step_user({CONF_HOST: HOST})
+        self.assertEqual(result["progress_action"], "discover_modules")
+        await self.finish_scan(flow, result)
+        self.assertEqual([item["value"] for item in flow._module_choices({})], ["1.3"])
+        self.gateway.read_outputs.assert_not_awaited()
+
+        directed_address = (1, 7)
+        self.gateway.discover.return_value = []
+        self.gateway.read_outputs.side_effect = lambda addresses, _timeout: {
+            address: [0] if address == directed_address else None for address in addresses
+        }
+        result = await flow.async_step_select_modules({"deep_scan": True})
+        self.assertEqual(result["progress_action"], "deep_scan_modules")
+        await self.finish_scan(flow, result)
+        self.assertEqual([item["value"] for item in flow._module_choices({})], ["1.7"])
+        self.gateway.read_outputs.assert_awaited()
+
+        self.gateway.read_outputs.reset_mock()
+        result = await flow.async_step_select_modules({
+            "rescan": True, "discovered_modules": ["1.7"], CONF_MODULE_ADDRESSES: "1.8",
+        })
+        self.assertEqual(result["progress_action"], "discover_modules")
+        form = await self.finish_scan(flow, result)
+        self.assertEqual(flow._module_choices({}), [])
+        self.assertNotIn("discovered_modules", form["data_schema"].schema)
+        self.gateway.read_outputs.assert_not_awaited()
+
+    async def finish_scan(self, flow: TISConfigFlow, result: ConfigFlowResult) -> ConfigFlowResult:
+        await result["progress_task"]
+        progress_done = await flow.async_step_scan_modules()
+        self.assertEqual(progress_done["step_id"], "select_modules")
+        return await flow.async_step_select_modules()
