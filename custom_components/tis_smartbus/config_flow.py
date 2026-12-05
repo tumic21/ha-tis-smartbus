@@ -138,7 +138,16 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
             except ValueError:
                 errors[CONF_HOST] = "invalid_host"
             else:
-                return self.async_update_reload_and_abort(entry, data_updates={CONF_HOST: host})
+                if host == entry.data[CONF_HOST]:
+                    return self.async_update_reload_and_abort(
+                        entry, reload_even_if_entry_is_unchanged=False,
+                    )
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data_updates={CONF_HOST: host},
+                    options={**entry.options, CONF_WRITABLE_RELAYS: []},
+                    reason="gateway_address_updated",
+                )
 
         return self.async_show_form(
             step_id="gateway_address",
@@ -446,14 +455,22 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
 class TISOptionsFlow(OptionsFlowWithReload):
     """Choose which confirmed relay channels Home Assistant can write."""
 
+    _approval_host: str | None = None
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         entry = self.config_entry
+        host = entry.data[CONF_HOST]
+        if self._approval_host is not None and self._approval_host != host:
+            return self.async_abort(reason="gateway_changed")
+        self._approval_host = host
         coordinator = entry.runtime_data if entry.state is ConfigEntryState.LOADED else None
         approved = entry.options.get(CONF_WRITABLE_RELAYS, ())
         choices = []
         for data in entry.data[CONF_MODULES]:
             module = Module(**data)
-            can_enable = coordinator is not None and coordinator.is_relay_module(module)
+            can_enable = (
+                coordinator is not None and coordinator.host == host and coordinator.is_relay_module(module)
+            )
             name = module.name or module.model or "TIS Module"
             for channel in module.output_channels():
                 key = module.relay_key(channel)

@@ -175,6 +175,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
     def relay_is_approved(self, module: Module, channel: int) -> bool:
         return (
             not self._stopping
+            and self.host == self._entry.data[CONF_HOST]
             and channel in module.output_channels()
             and module.relay_key(channel) in self._entry.options.get(CONF_WRITABLE_RELAYS, ())
         )

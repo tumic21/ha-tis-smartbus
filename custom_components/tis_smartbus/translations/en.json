@@ -14,7 +14,7 @@
       },
       "gateway_address": {
         "title": "Change the TIS gateway address",
-        "description": "The existing modules and channel identities will be kept.",
+        "description": "The existing modules and channel identities will be kept. A different address requires you to enable relay control again.",
         "data": {
           "host": "Gateway IPv4 address"
         }
@@ -63,6 +63,7 @@
     "abort": {
       "already_configured": "This integration is already configured.",
       "reconfigure_successful": "Gateway address updated.",
+      "gateway_address_updated": "Gateway address updated. To control relays, enable them again in the integration options.",
       "modules_added": "The selected modules have been added."
     },
     "progress": {
@@ -97,6 +98,7 @@
       }
     },
     "abort": {
+      "gateway_changed": "The gateway address changed. Reopen the integration options to choose relay channels for the new address.",
       "no_relay_outputs": "No configured relay modules are currently verified. Check the gateway and module status, then try again."
     },
     "error": {
