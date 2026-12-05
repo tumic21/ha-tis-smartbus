@@ -7,8 +7,10 @@ MANUFACTURER = "TIS Control"
 
 CONF_MODULES = "modules"
 CONF_MODULE_ADDRESSES = "module_addresses"
+CONF_READ_TIMEOUT = "read_timeout"
+CONF_STALE_AFTER = "stale_after"
 CONF_WRITABLE_RELAYS = "writable_relays"
 
 POLL_INTERVAL = timedelta(seconds=5)
-READ_TIMEOUT = 3.0
-STALE_AFTER = 15.0
+READ_TIMEOUT = 5.0
+STALE_AFTER = 60.0

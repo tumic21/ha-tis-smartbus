@@ -19,6 +19,8 @@ from tis_smartbus import DEFAULT_PORT, Category
 
 from .const import (
     CONF_MODULES,
+    CONF_READ_TIMEOUT,
+    CONF_STALE_AFTER,
     CONF_WRITABLE_RELAYS,
     DOMAIN,
     MANUFACTURER,
@@ -66,10 +68,11 @@ class Reading[T: (str, int)]:
 
     values: tuple[T, ...]
     observed_since: float
+    stale_after: float
 
     @property
     def expires_at(self) -> float:
-        return self.observed_since + STALE_AFTER
+        return self.observed_since + self.stale_after
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,9 +85,10 @@ def merge_readings[T: (str, int)](
     previous: dict[BusAddress, Reading[T]],
     fresh: dict[BusAddress, list[T] | None],
     observed_since: float,
+    stale_after: float,
 ) -> dict[BusAddress, Reading[T]]:
     return previous | {
-        address: Reading(tuple(values), observed_since)
+        address: Reading(tuple(values), observed_since, stale_after)
         for address, values in fresh.items()
         if values is not None
     }
@@ -100,6 +104,8 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         self.host = entry.data[CONF_HOST]
         self.modules = tuple(Module(**data) for data in entry.data[CONF_MODULES])
         self._entry = entry
+        self._read_timeout = entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT)
+        self._stale_after = entry.options.get(CONF_STALE_AFTER, STALE_AFTER)
         self._modules_by_address = {module.address: module for module in self.modules}
         self._input_addresses = [module.address for module in self.modules if module.input_count]
         self._output_addresses = [module.address for module in self.modules if module.output_count]
@@ -137,8 +143,8 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 # A slow module must not extend the freshness of earlier replies.
                 started_at = monotonic()
                 inputs, outputs = await asyncio.gather(
-                    gateway.read_inputs(self._input_addresses, READ_TIMEOUT),
-                    gateway.read_outputs(self._output_addresses, READ_TIMEOUT),
+                    gateway.read_inputs(self._input_addresses, self._read_timeout),
+                    gateway.read_outputs(self._output_addresses, self._read_timeout),
                 )
                 previous = self.data or GatewayData({}, {})
                 received_status = any(
@@ -153,8 +159,8 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     ):
                         raise UpdateFailed(f"No module status replies from {self.host} over UDP/{DEFAULT_PORT}")
                 return GatewayData(
-                    merge_readings(previous.inputs, inputs, started_at),
-                    merge_readings(previous.outputs, outputs, started_at),
+                    merge_readings(previous.inputs, inputs, started_at, self._stale_after),
+                    merge_readings(previous.outputs, outputs, started_at, self._stale_after),
                 )
         except OSError as error:
             raise UpdateFailed(f"Could not read {self.host} over UDP/{DEFAULT_PORT}: {error}") from error
@@ -211,7 +217,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         if levels is None:
             outputs.pop(address, None)
         else:
-            outputs[address] = Reading(tuple(levels), monotonic())
+            outputs[address] = Reading(tuple(levels), monotonic(), self._stale_after)
         # A relay update must not postpone the next poll of the other modules.
         self.data = GatewayData(previous.inputs, outputs)
         self.async_update_listeners()
@@ -229,7 +235,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 )
             try:
                 await self._gateway.connect()
-                levels = (await self._gateway.read_outputs([address], READ_TIMEOUT))[address]
+                levels = (await self._gateway.read_outputs([address], self._read_timeout))[address]
             except OSError as error:
                 await self._gateway.close()
                 self._publish_output_levels(address, None)
@@ -259,7 +265,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 return
 
             try:
-                levels = await self._gateway.write_output_and_read_levels(address, channel, level, READ_TIMEOUT)
+                levels = await self._gateway.write_output_and_read_levels(address, channel, level, self._read_timeout)
             except asyncio.CancelledError:
                 if not self._stopping:
                     self._publish_output_levels(address, None)

@@ -92,19 +92,26 @@
   "options": {
     "step": {
       "init": {
-        "title": "Enable relay control",
-        "description": "Choose the relay channels you want Home Assistant to control. To add modules, choose Reconfigure from the integration menu.",
+        "title": "Configure TIS SmartBus",
+        "description": "To add modules, choose Reconfigure from the integration menu.",
         "data": {
+          "read_timeout": "Status read timeout",
+          "stale_after": "Keep last reading for",
           "writable_relays": "Writable relay channels"
+        },
+        "data_description": {
+          "read_timeout": "How long to wait for module status during a poll, setup, or relay check.",
+          "stale_after": "How long to show the last known state during missed polls before marking a channel unavailable.",
+          "writable_relays": "Choose which relay channels Home Assistant can control."
         }
       }
     },
     "abort": {
-      "gateway_changed": "The gateway address changed. Reopen the integration options to choose relay channels for the new address.",
-      "no_relay_outputs": "No configured relay modules are currently verified. Check the gateway and module status, then try again."
+      "gateway_changed": "The gateway address changed. Reopen the integration options to apply settings for the new address."
     },
     "error": {
-      "invalid_relay_channels": "Select only channels from verified relay modules."
+      "invalid_relay_channels": "Select only channels from verified relay modules.",
+      "invalid_timing": "Enter a finite duration of at least one second."
     }
   },
   "exceptions": {

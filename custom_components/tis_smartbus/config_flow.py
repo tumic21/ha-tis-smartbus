@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from ipaddress import IPv4Address
 from itertools import batched
+from math import isfinite
 from typing import Any
 
 import probatio
@@ -19,10 +20,12 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlowWithReload,
 )
-from homeassistant.const import CONF_HOST
+from homeassistant.const import CONF_HOST, UnitOfTime
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
     BooleanSelector,
+    NumberSelector,
+    NumberSelectorConfig,
     SelectOptionDict,
     SelectSelector,
     SelectSelectorConfig,
@@ -33,9 +36,12 @@ from tis_smartbus import DEFAULT_PORT, Category, DiscoveredDevice
 from .const import (
     CONF_MODULES,
     CONF_MODULE_ADDRESSES,
+    CONF_READ_TIMEOUT,
+    CONF_STALE_AFTER,
     CONF_WRITABLE_RELAYS,
     DOMAIN,
     READ_TIMEOUT,
+    STALE_AFTER,
 )
 from .coordinator import Module, TISConfigEntry
 from .gateway import INPUT_COUNTS, BusAddress, TISGatewayClient, parse_bus_address
@@ -439,6 +445,7 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
         """Verify selected modules individually so their status replies do not compete."""
         configured = _configured_modules(entry)
         discovered = self._discovered
+        read_timeout = entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT) if entry is not None else READ_TIMEOUT
         modules = []
         missing = []
         for address in addresses:
@@ -452,8 +459,8 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
 
             async with self._gateway(host, entry) as gateway:
                 inputs, outputs = await asyncio.gather(
-                    gateway.read_inputs(input_addresses, READ_TIMEOUT),
-                    gateway.read_outputs(output_addresses, READ_TIMEOUT),
+                    gateway.read_inputs(input_addresses, read_timeout),
+                    gateway.read_outputs(output_addresses, read_timeout),
                 )
                 input_count = len(inputs.get(address) or ())
                 output_count = len(outputs.get(address) or ())
@@ -477,7 +484,7 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class TISOptionsFlow(OptionsFlowWithReload):
-    """Choose which confirmed relay channels Home Assistant can write."""
+    """Configure status timing and relay permissions."""
 
     _approval_host: str | None = None
 
@@ -504,25 +511,41 @@ class TISOptionsFlow(OptionsFlowWithReload):
                         label=f"{name} ({module.address_text}) — channel {channel}",
                     ))
 
-        if not choices:
-            return self.async_abort(reason="no_relay_outputs")
-
+        timing: dict[str, float] = {
+            CONF_READ_TIMEOUT: entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT),
+            CONF_STALE_AFTER: entry.options.get(CONF_STALE_AFTER, STALE_AFTER),
+        }
         errors = {}
         if user_input is not None:
-            selected = list(dict.fromkeys(user_input.get(CONF_WRITABLE_RELAYS, ())))
-            if set(selected) <= {choice["value"] for choice in choices}:
-                return self.async_create_entry(data={**entry.options, CONF_WRITABLE_RELAYS: selected})
-            errors[CONF_WRITABLE_RELAYS] = "invalid_relay_channels"
+            updates: dict[str, Any] = {key: user_input.get(key, value) for key, value in timing.items()}
+            errors = {
+                key: "invalid_timing" for key, seconds in updates.items()
+                if not isfinite(seconds) or seconds < 1
+            }
+            if CONF_WRITABLE_RELAYS in user_input:
+                selected = list(dict.fromkeys(user_input[CONF_WRITABLE_RELAYS]))
+                if not set(selected) <= {choice["value"] for choice in choices}:
+                    errors[CONF_WRITABLE_RELAYS if choices else "base"] = "invalid_relay_channels"
+                elif choices:
+                    updates[CONF_WRITABLE_RELAYS] = selected
+            if not errors:
+                return self.async_create_entry(data={**entry.options, **updates})
 
+        seconds_selector = NumberSelector(
+            NumberSelectorConfig(min=1, step="any", unit_of_measurement=UnitOfTime.SECONDS),
+        )
+        schema: dict[Any, Any] = {
+            probatio.Required(key, default=value): seconds_selector for key, value in timing.items()
+        }
+        if choices:
+            schema[probatio.Optional(CONF_WRITABLE_RELAYS)] = SelectSelector(
+                SelectSelectorConfig(options=choices, multiple=True),
+            )
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                probatio.Schema({
-                    probatio.Optional(CONF_WRITABLE_RELAYS): SelectSelector(
-                        SelectSelectorConfig(options=choices, multiple=True),
-                    )
-                }),
-                {CONF_WRITABLE_RELAYS: list(approved)} if user_input is None else user_input,
+                probatio.Schema(schema),
+                {**timing, CONF_WRITABLE_RELAYS: list(approved)} if user_input is None else user_input,
             ),
             errors=errors,
         )

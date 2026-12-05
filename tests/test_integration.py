@@ -19,10 +19,13 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError
 from tis_smartbus import Category, DiscoveredDevice
 
+from custom_components.tis_smartbus.binary_sensor import TISInput
 from custom_components.tis_smartbus.config_flow import TISConfigFlow, TISOptionsFlow
 from custom_components.tis_smartbus.const import (
     CONF_MODULES,
     CONF_MODULE_ADDRESSES,
+    CONF_READ_TIMEOUT,
+    CONF_STALE_AFTER,
     CONF_WRITABLE_RELAYS,
     DOMAIN,
     STALE_AFTER,
@@ -137,6 +140,72 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(listener.call_count, 2)
         self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
 
+    async def test_timing_options_are_available_without_writable_relays(self) -> None:
+        entries = self.hass.config_entries
+        with patch.object(entries, "async_setup", return_value=True):
+            await entries.async_add(self.entry)
+        entries.async_update_entry(self.entry, options={"other_option": True})
+
+        with (
+            patch.object(entries.options, "async_create_flow", return_value=TISOptionsFlow()),
+            patch.object(entries, "async_schedule_reload") as reload_entry,
+        ):
+            form = await entries.options.async_init(self.entry.entry_id)
+            self.assertEqual(form["data_schema"]({}), {CONF_READ_TIMEOUT: 5.0, CONF_STALE_AFTER: 60.0})
+            self.assertNotIn(CONF_WRITABLE_RELAYS, form["data_schema"].schema)
+
+            invalid = await entries.options.async_configure(form["flow_id"], {CONF_READ_TIMEOUT: float("inf")})
+            self.assertEqual(invalid["errors"], {CONF_READ_TIMEOUT: "invalid_timing"})
+            reload_entry.assert_not_called()
+
+            result = await entries.options.async_configure(form["flow_id"], {
+                CONF_READ_TIMEOUT: 7.5, CONF_STALE_AFTER: 90.0,
+            })
+
+        self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(self.entry.options, {
+            "other_option": True, CONF_READ_TIMEOUT: 7.5, CONF_STALE_AFTER: 90.0,
+        })
+        reload_entry.assert_called_once_with(self.entry.entry_id)
+
+    async def test_saved_timings_apply_to_polling_and_relay_status(self) -> None:
+        entries = self.hass.config_entries
+        with patch.object(entries, "async_setup", return_value=True):
+            await entries.async_add(self.entry)
+        with (
+            patch.object(entries.options, "async_create_flow", return_value=TISOptionsFlow()),
+            patch.object(entries, "async_schedule_reload"),
+        ):
+            form = await entries.options.async_init(self.entry.entry_id)
+            await entries.options.async_configure(form["flow_id"], {
+                CONF_READ_TIMEOUT: 7.5, CONF_STALE_AFTER: 90.0,
+            })
+        self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [RELAY_KEY])
+
+        coordinator = TISCoordinator(self.hass, self.entry)
+        self.addAsyncCleanup(coordinator.async_shutdown)
+        channel = TISInput(coordinator, coordinator.modules[0], 1)
+        with (
+            patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock,
+            patch("custom_components.tis_smartbus.entity.monotonic", side_effect=clock),
+        ):
+            await coordinator.async_config_entry_first_refresh()
+            self.gateway.read_inputs.assert_awaited_once_with([INPUT], 7.5)
+            self.gateway.read_outputs.assert_awaited_once_with([RELAY], 7.5)
+            self.gateway.read_outputs.reset_mock()
+            self.gateway.write_output_and_read_levels.return_value = [100]
+
+            clock.return_value = 110
+            await coordinator.async_set_relay(RELAY, 1, True)
+            self.gateway.read_outputs.assert_awaited_once_with([RELAY], 7.5)
+            self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 7.5)
+            self.assertEqual(coordinator.data.outputs[RELAY].expires_at, 200)
+
+            clock.return_value = 189
+            self.assertTrue(channel.available)
+            clock.return_value = 190
+            self.assertFalse(channel.available)
+
     async def test_silent_bus_defers_setup(self) -> None:
         self.gateway.read_inputs.return_value = {INPUT: None}
         self.gateway.read_outputs.return_value = {RELAY: None}
@@ -148,6 +217,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.entry._async_set_state(self.hass, ConfigEntryState.SETUP_RETRY, None)
         with patch.object(self.hass.config_entries, "async_setup", return_value=True):
             await self.hass.config_entries.async_add(self.entry)
+        self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, CONF_READ_TIMEOUT: 8.0})
         self.gateway.read_inputs.return_value = {(1, 7): None}
         self.gateway.read_outputs.return_value = {(1, 7): [0]}
         self.gateway.discover.return_value = []
@@ -161,6 +231,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
 
         self.assertEqual(result["reason"], "modules_added")
         self.assertEqual(self.entry.data[CONF_MODULES][-1]["device"], 7)
+        self.gateway.read_outputs.assert_awaited_once_with([(1, 7)], 8.0)
         reload_entry.assert_called_once_with(self.entry.entry_id)
 
     async def test_sustained_silence_fails_poll_until_status_recovers(self) -> None:
