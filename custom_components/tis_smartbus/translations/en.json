@@ -21,11 +21,12 @@
       },
       "select_modules": {
         "title": "Add TIS modules",
-        "description": "Select modules or enter their addresses. Home Assistant checks each module for inputs and outputs.",
+        "description": "Select modules or enter their addresses. If a module is missing, run a deep scan to check individual addresses. Allow a few minutes per bus subnet.",
         "data": {
           "discovered_modules": "Discovered modules",
           "module_addresses": "Module addresses",
-          "rescan": "Scan again"
+          "rescan": "Scan again",
+          "deep_scan": "Run a deep scan"
         },
         "data_description": {
           "module_addresses": "Separate addresses with commas or spaces. Example 1.10, 1.11"
@@ -67,7 +68,8 @@
       "modules_added": "The selected modules have been added."
     },
     "progress": {
-      "discover_modules": "Checking for TIS modules and reading output status. Allow a few minutes per bus subnet."
+      "discover_modules": "Looking for modules that respond to bus-wide discovery.",
+      "deep_scan_modules": "Checking individual TIS addresses for output status. Allow a few minutes per bus subnet."
     }
   },
   "entity": {

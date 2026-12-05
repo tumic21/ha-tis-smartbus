@@ -46,6 +46,7 @@ _OUTPUT_SCAN_BATCH_SIZE = 4
 _OUTPUT_SCAN_TIMEOUT = 2.4
 _SELECTED_MODULES = "discovered_modules"
 _RESCAN = "rescan"
+_DEEP_SCAN = "deep_scan"
 
 
 def _addresses(user_input: dict[str, Any]) -> list[BusAddress]:
@@ -72,6 +73,7 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
     _discovered_outputs: set[BusAddress] | None = None
     _scan_task: asyncio.Task[None] | None = None
     _scan_failed = False
+    _deep_scan = False
     _previous_selection: dict[str, Any] | None = None
 
     @staticmethod
@@ -194,16 +196,19 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
             self._discovered = None
             self._discovered_outputs = None
 
-        if self._discovered is None or (user_input and user_input.get(_RESCAN)):
+        deep_scan = bool(user_input and user_input.get(_DEEP_SCAN))
+        if self._discovered is None or deep_scan or (user_input and user_input.get(_RESCAN)):
+            self._deep_scan = deep_scan
             self._previous_selection = user_input
             return await self.async_step_scan_modules()
 
         choices = self._module_choices(_configured_modules(entry))
+        choice_values = {choice["value"] for choice in choices}
         errors = {"base": "cannot_discover"} if self._scan_failed else {}
         placeholders = {"port": str(DEFAULT_PORT)}
         if user_input is not None:
             errors = {}
-            if not set(user_input.get(_SELECTED_MODULES, ())) <= {choice["value"] for choice in choices}:
+            if not set(user_input.get(_SELECTED_MODULES, ())) <= choice_values:
                 errors[_SELECTED_MODULES] = "invalid_module_selection"
             try:
                 addresses = _addresses(user_input)
@@ -221,7 +226,14 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
             )
         schema[probatio.Optional(CONF_MODULE_ADDRESSES)] = TextSelector()
         schema[probatio.Optional(_RESCAN, default=False)] = BooleanSelector()
-        suggested = {**(user_input or self._previous_selection or {}), _RESCAN: False}
+        schema[probatio.Optional(_DEEP_SCAN, default=False)] = BooleanSelector()
+        suggested = dict(user_input if user_input is not None else self._previous_selection or {})
+        self._previous_selection = None
+        if _SELECTED_MODULES in suggested:
+            suggested[_SELECTED_MODULES] = [
+                value for value in suggested[_SELECTED_MODULES] if value in choice_values
+            ]
+        suggested.update({_RESCAN: False, _DEEP_SCAN: False})
         return self.async_show_form(
             step_id="select_modules",
             data_schema=self.add_suggested_values_to_schema(probatio.Schema(schema), suggested),
@@ -238,13 +250,13 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
                 return await self.async_step_user()
             self._scan_failed = False
             self._scan_task = self.hass.async_create_background_task(
-                self._discover(host, entry), "TIS module discovery", eager_start=False,
+                self._discover(host, entry, deep=self._deep_scan), "TIS module discovery", eager_start=False,
             )
 
         if not self._scan_task.done():
             return self.async_show_progress(
                 step_id="scan_modules",
-                progress_action="discover_modules",
+                progress_action="deep_scan_modules" if self._deep_scan else "discover_modules",
                 progress_task=self._scan_task,
             )
 
@@ -261,15 +273,24 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
         if entry is None:
             async with TISGatewayClient(host) as gateway:
                 yield gateway
-        elif entry.state is ConfigEntryState.LOADED and entry.data[CONF_HOST] == host:
-            async with entry.runtime_data.async_gateway() as gateway:
-                yield gateway
-        else:
-            raise OSError("The configured TIS gateway is not running")
+            return
 
-    async def _discover(self, host: str, entry: TISConfigEntry | None) -> None:
-        discovered = self._discovered if self._discovered is not None else {}
-        discovered_outputs = self._discovered_outputs if self._discovered_outputs is not None else set()
+        async with entry.setup_lock:
+            if entry.data[CONF_HOST] != host:
+                raise OSError("The configured TIS gateway address changed")
+            if entry.state is ConfigEntryState.LOADED and entry.runtime_data.host == host:
+                async with entry.runtime_data.async_gateway() as gateway:
+                    yield gateway
+            elif entry.state is ConfigEntryState.SETUP_RETRY:
+                # The failed setup released the socket. Probe while the next retry waits.
+                async with TISGatewayClient(host) as gateway:
+                    yield gateway
+            else:
+                raise OSError("The configured TIS gateway is not running")
+
+    async def _discover(self, host: str, entry: TISConfigEntry | None, *, deep: bool) -> None:
+        discovered: dict[BusAddress, DiscoveredDevice] = {}
+        discovered_outputs: set[BusAddress] = set()
         self._discovered = discovered
         self._discovered_outputs = discovered_outputs
 
@@ -281,6 +302,9 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
                 if not device.name and previous is not None:
                     device = replace(device, name=previous.name)
                 discovered[device.address] = device
+
+        if not deep:
+            return
 
         # Some relays answer directed status requests while ignoring bus-wide discovery.
         configured = _configured_modules(entry)
