@@ -22,6 +22,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_HOST, UnitOfTime
 from homeassistant.core import callback
+from homeassistant.helpers import entity_registry
 from homeassistant.helpers.selector import (
     BooleanSelector,
     NumberSelector,
@@ -497,19 +498,24 @@ class TISOptionsFlow(OptionsFlowWithReload):
         self._approval_host = host
         coordinator = entry.runtime_data if entry.state is ConfigEntryState.LOADED else None
         approved = entry.options.get(CONF_WRITABLE_RELAYS, ())
+        registry = entity_registry.async_get(self.hass)
         choices = []
         for data in entry.data[CONF_MODULES]:
             module = Module(**data)
             can_enable = (
                 coordinator is not None and coordinator.host == host and coordinator.is_relay_module(module)
             )
-            name = module.name or module.model or "TIS Module"
+            module_name = module.name or module.model or "TIS Module"
             for channel in module.output_channels():
                 key = module.relay_key(channel)
                 if can_enable or key in approved:
+                    unique_id = module.channel_unique_id(entry.entry_id, "output", channel)
+                    sensor_id = registry.async_get_entity_id("sensor", DOMAIN, unique_id)
+                    sensor = registry.async_get(sensor_id) if sensor_id is not None else None
+                    name = (sensor.name or sensor.original_name) if sensor is not None else None
                     choices.append(SelectOptionDict(
                         value=key,
-                        label=f"{name} ({module.address_text}) — channel {channel}",
+                        label=f"{name or module_name} · {module.address_text}, channel {channel}",
                     ))
 
         timing: dict[str, float] = {

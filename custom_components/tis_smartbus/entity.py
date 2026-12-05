@@ -31,7 +31,7 @@ class TISChannelEntity[T: (str, int)](CoordinatorEntity[TISCoordinator]):
         self._channel_index = channel - 1
         self._readings = readings
         device_id = f"{coordinator.entry_id}:{module.address_text}"
-        self._attr_unique_id = f"{device_id}:{direction}:{channel}"
+        self._attr_unique_id = module.channel_unique_id(coordinator.entry_id, direction, channel)
         self._attr_translation_placeholders = {"channel": str(channel)}
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_id)},

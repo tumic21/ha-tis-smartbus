@@ -67,6 +67,9 @@ class Module:
     def relay_key(self, channel: int) -> str:
         return f"{self.address_text}:{channel}"
 
+    def channel_unique_id(self, entry_id: str, direction: str, channel: int) -> str:
+        return f"{entry_id}:{self.address_text}:{direction}:{channel}"
+
     def output_channels(self) -> range:
         return range(1, min(self.output_count, MAX_OUTPUT_CHANNEL) + 1)
 

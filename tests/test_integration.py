@@ -109,8 +109,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             await self.hass.config_entries.async_add(self.entry)
 
     async def test_gateway_change_requires_reapproval(self) -> None:
-        with patch.object(self.hass.config_entries, "async_setup", return_value=True):
-            await self.hass.config_entries.async_add(self.entry)
+        await self.async_load_registries()
         options_flow = TISOptionsFlow()
         options_flow.hass = self.hass
         options_flow.handler = self.entry.entry_id
@@ -237,10 +236,40 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         })
         reload_entry.assert_called_once_with(self.entry.entry_id)
 
+    async def test_writable_relay_labels_use_current_sensor_names_and_physical_channels(self) -> None:
+        await self.async_load_registries()
+        flow = TISOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "options-flow"
+
+        form = await flow.async_step_init()
+        selector = next(
+            selector for key, selector in form["data_schema"].schema.items()
+            if key.schema == CONF_WRITABLE_RELAYS
+        )
+        self.assertEqual(
+            selector.config["options"], [{"value": RELAY_KEY, "label": f"{RELAY_MODEL} · 1.3, channel 1"}],
+        )
+
+        relay = TISOutputLevel(self.coordinator, self.coordinator.modules[1], 1)
+        registry = entity_registry.async_get(self.hass)
+        sensor = registry.async_get_or_create(
+            "sensor", DOMAIN, relay.unique_id, config_entry=self.entry, original_name="Relay 1",
+        )
+        registry.async_update_entity(sensor.entity_id, name="Kitchen lights", new_entity_id="sensor.kitchen_lights")
+        form = await flow.async_step_init()
+        selector = next(
+            selector for key, selector in form["data_schema"].schema.items()
+            if key.schema == CONF_WRITABLE_RELAYS
+        )
+        self.assertEqual(
+            selector.config["options"], [{"value": RELAY_KEY, "label": "Kitchen lights · 1.3, channel 1"}],
+        )
+
     async def test_saved_timings_apply_to_polling_and_relay_status(self) -> None:
+        await self.async_load_registries()
         entries = self.hass.config_entries
-        with patch.object(entries, "async_setup", return_value=True):
-            await entries.async_add(self.entry)
         with (
             patch.object(entries.options, "async_create_flow", return_value=TISOptionsFlow()),
             patch.object(entries, "async_schedule_reload"),
