@@ -22,7 +22,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.storage import Store
-from tis_smartbus import Category, DiscoveredDevice
+from tis_smartbus import Category, DiscoveredDevice, lookup
 
 from custom_components.tis_smartbus import async_migrate_entry, async_setup
 from custom_components.tis_smartbus.binary_sensor import TISInput
@@ -203,10 +203,44 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         registry.async_update_entity(switch.entity_id, name="Kitchen lights")
 
         self.assertTrue(await async_migrate_entry(self.hass, self.entry))
-        self.assertEqual(self.entry.minor_version, 2)
+        self.assertEqual(self.entry.minor_version, 3)
+        self.assertEqual(self.entry.title, "TIS SmartBus Gateway")
         self.assertIsNone(registry.async_get(switch.entity_id))
         self.assertEqual(registry.async_get(sensor.entity_id).name, "Kitchen lights")
         self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [RELAY_KEY])
+
+    async def test_gateway_rename_preserves_custom_entry_and_device_names(self) -> None:
+        await self.async_load_registries()
+        self.hass.config_entries.async_update_entry(self.entry, minor_version=2, title="Main gateway")
+        registry = device_registry.async_get(self.hass)
+        gateway = registry.async_get_or_create(
+            config_entry_id=self.entry.entry_id,
+            identifiers={(DOMAIN, self.entry.entry_id)},
+            name="TIS Gateway",
+        )
+        registry.async_update_device(gateway.id, name_by_user="Utility gateway")
+
+        self.assertTrue(await async_migrate_entry(self.hass, self.entry))
+        self.coordinator.register_gateway()
+
+        self.assertEqual(self.entry.minor_version, 3)
+        self.assertEqual(self.entry.title, "Main gateway")
+        self.assertEqual(self.coordinator.gateway_device_id, gateway.id)
+        updated_gateway = registry.async_get(gateway.id)
+        self.assertEqual(updated_gateway.name, "TIS SmartBus Gateway")
+        self.assertEqual(updated_gateway.name_by_user, "Utility gateway")
+
+    def test_module_device_name_uses_remark_then_model_then_address(self) -> None:
+        module = self.coordinator.modules[1]
+        relay = TISOutputLevel(self.coordinator, module, 1)
+        self.assertEqual(relay.device_info.name, f"{RELAY_MODEL} (1.3)")
+
+        named_relay = TISOutputLevel(self.coordinator, replace(module, name="Utility panel"), 1)
+        self.assertEqual(named_relay.device_info.name, "Utility panel")
+
+        unknown_model = lookup(0xFFFF).model
+        unknown_module = TISOutputLevel(self.coordinator, replace(module, model=unknown_model), 1)
+        self.assertEqual(unknown_module.device_info.name, "TIS Module 1.3")
 
     async def test_timing_options_are_available_without_writable_relays(self) -> None:
         entries = self.hass.config_entries
@@ -249,7 +283,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             if key.schema == CONF_WRITABLE_RELAYS
         )
         self.assertEqual(
-            selector.config["options"], [{"value": RELAY_KEY, "label": f"{RELAY_MODEL} · 1.3, channel 1"}],
+            selector.config["options"], [{"value": RELAY_KEY, "label": f"{RELAY_MODEL} (1.3) · Relay 1"}],
         )
 
         relay = TISOutputLevel(self.coordinator, self.coordinator.modules[1], 1)
@@ -386,7 +420,9 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         result = await flow.async_step_user({CONF_HOST: HOST})
         self.assertEqual(result["progress_action"], "discover_modules")
         await self.finish_scan(flow, result)
-        self.assertEqual([item["value"] for item in flow._module_choices({})], ["1.3"])
+        self.assertEqual(flow._module_choices({}), [
+            {"value": "1.3", "label": f"Broadcast relay ({RELAY_MODEL}, 1.3) — Output"},
+        ])
         self.gateway.read_outputs.assert_not_awaited()
 
         directed_address = (1, 7)
@@ -397,7 +433,9 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         result = await flow.async_step_select_modules({"deep_scan": True})
         self.assertEqual(result["progress_action"], "deep_scan_modules")
         await self.finish_scan(flow, result)
-        self.assertEqual([item["value"] for item in flow._module_choices({})], ["1.7"])
+        self.assertEqual(flow._module_choices({}), [
+            {"value": "1.7", "label": f"{RELAY_MODEL} (1.7) — Output"},
+        ])
         self.gateway.read_outputs.assert_awaited()
 
         self.gateway.read_outputs.reset_mock()

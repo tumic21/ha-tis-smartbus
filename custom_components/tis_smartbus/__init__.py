@@ -6,7 +6,7 @@ from asyncio import CancelledError
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-from .const import DOMAIN, SERVICE_SET_RELAY
+from .const import DOMAIN, GATEWAY_NAME, SERVICE_SET_RELAY
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -37,7 +37,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: TISConfigEntry) -> bool:
-    """Retire legacy switch entities in favor of each channel's existing sensor."""
+    """Migrate legacy relay entities and the default gateway title."""
     from homeassistant.helpers import entity_registry
 
     if entry.version != 1:
@@ -56,7 +56,9 @@ async def async_migrate_entry(hass: HomeAssistant, entry: TISConfigEntry) -> boo
                 if sensor is not None and sensor.name is None:
                     registry.async_update_entity(sensor_id, name=legacy.name)
             registry.async_remove(legacy.entity_id)
-        hass.config_entries.async_update_entry(entry, minor_version=2)
+    if entry.minor_version < 3:
+        title = GATEWAY_NAME if entry.title == "TIS Gateway" else entry.title
+        hass.config_entries.async_update_entry(entry, minor_version=3, title=title)
     return True
 
 

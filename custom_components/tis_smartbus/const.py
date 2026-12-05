@@ -4,6 +4,7 @@ from datetime import timedelta
 
 DOMAIN = "tis_smartbus"
 MANUFACTURER = "TIS Control"
+GATEWAY_NAME = "TIS SmartBus Gateway"
 
 CONF_MODULES = "modules"
 CONF_MODULE_ADDRESSES = "module_addresses"

@@ -41,10 +41,11 @@ from .const import (
     CONF_STALE_AFTER,
     CONF_WRITABLE_RELAYS,
     DOMAIN,
+    GATEWAY_NAME,
     READ_TIMEOUT,
     STALE_AFTER,
 )
-from .coordinator import Module, TISConfigEntry
+from .coordinator import Module, TISConfigEntry, format_module_name
 from .gateway import INPUT_COUNTS, BusAddress, TISGatewayClient, parse_bus_address
 
 _DISCOVERY_PASSES = 3
@@ -73,7 +74,7 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
     """Configure the gateway and add modules by discovery or bus address."""
 
     VERSION = 1
-    MINOR_VERSION = 2
+    MINOR_VERSION = 3
 
     _setup_host: str | None = None
     _discovery_host: str | None = None
@@ -377,11 +378,9 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
                 kinds = f"{kinds}, already added"
             value = f"{address[0]}.{address[1]}"
             name = (module.name if module is not None else None) or (device.name if device is not None else None)
-            model = device.device_type.model if device is not None else module.model or "TIS module"
-            details = f"{model}, {value}" if name else value
-            choices.append(SelectOptionDict(
-                value=value, label=f"{name or model} ({details}) — {kinds}",
-            ))
+            model = device.device_type.model if device is not None else module.model
+            label = format_module_name(value, name, model, include_details=True)
+            choices.append(SelectOptionDict(value=value, label=f"{label} — {kinds}"))
         return choices
 
     async def _save_modules(
@@ -439,7 +438,7 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
             return self.async_update_reload_and_abort(
                 entry, data_updates={CONF_MODULES: inventory}, reason="modules_added",
             )
-        return self.async_create_entry(title="TIS Gateway", data={CONF_HOST: host, CONF_MODULES: inventory})
+        return self.async_create_entry(title=GATEWAY_NAME, data={CONF_HOST: host, CONF_MODULES: inventory})
 
     async def _probe(
         self, host: str, entry: TISConfigEntry | None, addresses: list[BusAddress],
@@ -505,18 +504,20 @@ class TISOptionsFlow(OptionsFlowWithReload):
             can_enable = (
                 coordinator is not None and coordinator.host == host and coordinator.is_relay_module(module)
             )
-            module_name = module.name or module.model or "TIS Module"
+            module_name = format_module_name(module.address_text, module.name, module.model, include_details=True)
             for channel in module.output_channels():
                 key = module.relay_key(channel)
                 if can_enable or key in approved:
                     unique_id = module.channel_unique_id(entry.entry_id, "output", channel)
                     sensor_id = registry.async_get_entity_id("sensor", DOMAIN, unique_id)
                     sensor = registry.async_get(sensor_id) if sensor_id is not None else None
-                    name = (sensor.name or sensor.original_name) if sensor is not None else None
-                    choices.append(SelectOptionDict(
-                        value=key,
-                        label=f"{name or module_name} · {module.address_text}, channel {channel}",
-                    ))
+                    if sensor is not None and sensor.name:
+                        label = f"{sensor.name} · {module.address_text}, channel {channel}"
+                    else:
+                        original_name = sensor.original_name if sensor is not None else None
+                        relay_name = original_name or f"Relay {channel}"
+                        label = f"{module_name} · {relay_name}"
+                    choices.append(SelectOptionDict(value=key, label=label))
 
         timing: dict[str, float] = {
             CONF_READ_TIMEOUT: entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT),

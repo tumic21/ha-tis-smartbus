@@ -9,7 +9,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, MANUFACTURER
-from .coordinator import GatewayData, Module, Reading, TISCoordinator
+from .coordinator import GatewayData, Module, Reading, TISCoordinator, format_module_name
 from .gateway import BusAddress
 
 
@@ -35,7 +35,7 @@ class TISChannelEntity[T: (str, int)](CoordinatorEntity[TISCoordinator]):
         self._attr_translation_placeholders = {"channel": str(channel)}
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_id)},
-            name=module.name or f"TIS Module {module.address_text}",
+            name=format_module_name(module.address_text, module.name, module.model),
             manufacturer=MANUFACTURER,
             model=module.model,
             via_device_id=coordinator.gateway_device_id,

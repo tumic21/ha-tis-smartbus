@@ -25,6 +25,7 @@ from .const import (
     CONF_STALE_AFTER,
     CONF_WRITABLE_RELAYS,
     DOMAIN,
+    GATEWAY_NAME,
     MANUFACTURER,
     POLL_INTERVAL,
     READ_TIMEOUT,
@@ -43,6 +44,22 @@ RELAY_MODELS = frozenset(
 )
 
 type TISConfigEntry = ConfigEntry[TISCoordinator]
+
+
+def format_module_name(
+    address: str, name: str | None, model: str | None, *, include_details: bool = False,
+) -> str:
+    """Name a module from its SmartBus remark or hardware details."""
+    name = (name or "").strip()
+    model = (model or "").strip()
+    if model.startswith("TIS 0x"):
+        model = ""  # The library uses a hexadecimal device code for unknown models.
+    if name:
+        if include_details:
+            details = f"{model}, {address}" if model and model != name else address
+            return f"{name} ({details})"
+        return name
+    return f"{model} ({address})" if model else f"TIS Module {address}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +149,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             config_entry_id=self.entry_id,
             identifiers={(DOMAIN, self.entry_id)},
             manufacturer=MANUFACTURER,
-            name="TIS Gateway",
+            name=GATEWAY_NAME,
         )
         self.gateway_device_id = gateway.id
 
