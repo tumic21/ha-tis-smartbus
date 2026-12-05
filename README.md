@@ -20,7 +20,7 @@ Requires Home Assistant **2026.12.0** or later.
 1. Open **Settings → Marketplace → Add from link** and enter `tumic21/ha-tis-smartbus`. Connect GitHub if prompted.
 2. Open **TIS SmartBus** and select **Install**.
 
-For manual installation, copy the `custom_components/tis_smartbus` folder into the Home Assistant configuration directory and restart Home Assistant.
+For manual installation, copy the `tis_smartbus` folder into `custom_components` in the Home Assistant configuration directory. Check that `<config>/custom_components/tis_smartbus/manifest.json` exists, then restart Home Assistant.
 <!-- ha-marketplace:exclude-end -->
 
 ## Set up a gateway
