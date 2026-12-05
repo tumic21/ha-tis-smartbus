@@ -201,7 +201,9 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             outputs.pop(address, None)
         else:
             outputs[address] = Reading(tuple(levels), monotonic())
-        self.async_set_updated_data(GatewayData(previous.inputs, outputs))
+        # A relay update must not postpone the next poll of the other modules.
+        self.data = GatewayData(previous.inputs, outputs)
+        self.async_update_listeners()
 
     async def async_set_relay(self, address: BusAddress, channel: int, on: bool) -> None:
         """Verify the approved target, write once, and publish the confirmed status."""
