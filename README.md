@@ -18,21 +18,29 @@ Requires Home Assistant **2026.12.0** or later.
 ## Install
 
 1. Open **Settings → Marketplace → Add from link** and enter `tumic21/ha-tis-smartbus`. Connect GitHub if prompted.
-2. Open **TIS SmartBus** and select **Install**.
+2. Select **Add**, open **TIS SmartBus**, and select **Install**. Continue in the integration setup form when it opens.
 
-For manual installation, copy the `tis_smartbus` folder into `custom_components` in the Home Assistant configuration directory. Check that `<config>/custom_components/tis_smartbus/manifest.json` exists, then restart Home Assistant.
+For a manual install or update, copy this repository's `custom_components/tis_smartbus` folder into the `custom_components` folder in your Home Assistant configuration directory. Replace the existing `tis_smartbus` folder if present. Check that `<config>/custom_components/tis_smartbus/manifest.json` exists, then restart Home Assistant.
+
+The Marketplace installs releases. Install available updates under **Settings → Updates**, then restart Home Assistant to apply them. To use changes on the `main` branch before they appear in a release, use the manual installation steps. [Home Assistant Marketplace updates](https://www.home-assistant.io/integrations/marketplace/#keeping-installations-up-to-date)
 <!-- ha-marketplace:exclude-end -->
 
 ## Set up a gateway
 
-1. Open **Settings → Devices & services → Add integration** and select **TIS SmartBus**.
-2. Enter the IPv4 address of your TIS IP gateway. Leave the module list blank to scan, or enter known `subnet.device` addresses separated by commas or spaces, for example `1.10, 1.11`.
-3. Verify the displayed input states and output levels. To add modules or change the gateway address later, use **Reconfigure** on the existing entry.
-4. To control a relay, verify the physical load and its channel number. Open the integration options and select the channel under **Writable relay channels**. The picker shows the sensor name alongside the module address and channel number, for example **Kitchen lights · 1.3, channel 8**. After saving, open the module's device page and use the toggle under **Controls**.
+1. Open the **TIS SmartBus** setup form. You can also open it from **Settings → Devices & services → Add integration**.
+2. Enter the IPv4 address of your TIS IP gateway. Enter known `subnet.device` addresses separated by commas or spaces, for example `1.10, 1.11`, or leave **Module addresses** blank to scan.
+3. If you scanned, select the modules to add and submit. If a module is missing, enter its address or select **Run a deep scan** and submit to scan again. A deep scan can take a few minutes per bus subnet.
+4. Verify the reported inputs and outputs on each module's device page.
+
+To add modules later, open **Reconfigure** from the gateway entry's menu and choose **Add modules** or **Add by address**. Use **Change gateway address** to update the IPv4 address. Changing the address clears relay approvals for that gateway.
 
 Use one TIS SmartBus entry per Home Assistant instance. The gateway and Home Assistant need a route for UDP port `6000` requests and replies. A Linux Home Assistant Container can use host networking. Close any TIS diagnostic tool using port `6000` on the same host before loading the integration.
 
 ## Relay control and recovery
+
+1. In **Settings → Devices & services**, open **TIS SmartBus** and select **Configure** (the cogwheel) on the gateway entry.
+2. Verify the physical load, then select its channel under **Writable relay channels** and save. A renamed sensor appears with its module address and channel number, for example **Kitchen lights · 1.3, channel 8**.
+3. Open the module's device page. Use the switch under **Controls**. The read-only On/Off entity appears under **Sensors**.
 
 The switch and status sensor both use the state reported by the gateway. Automations can target the switch or run **TIS SmartBus: Set relay** (`tis_smartbus.set_relay`) against the sensor. Both commands send the requested on or off level and verify the result. If confirmation is missing, check the current state before issuing another command. Polling resumes state updates as soon as a valid reply is received.
 
