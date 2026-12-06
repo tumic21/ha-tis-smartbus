@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from .coordinator import TISConfigEntry
 
 
-PLATFORMS = ("binary_sensor", "sensor")
+PLATFORMS = ("binary_sensor", "sensor", "switch")
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -55,7 +55,6 @@ async def async_migrate_entry(hass: HomeAssistant, entry: TISConfigEntry) -> boo
                 sensor = registry.async_get(sensor_id)
                 if sensor is not None and sensor.name is None:
                     registry.async_update_entity(sensor_id, name=legacy.name)
-            registry.async_remove(legacy.entity_id)
     if entry.minor_version < 3:
         title = GATEWAY_NAME if entry.title == "TIS Gateway" else entry.title
         hass.config_entries.async_update_entry(entry, minor_version=3, title=title)

@@ -89,6 +89,14 @@
           "off": "Off"
         }
       }
+    },
+    "switch": {
+      "relay": {
+        "name": "Relay {channel}"
+      },
+      "named_relay": {
+        "name": "{name} · CH {channel}"
+      }
     }
   },
   "services": {
@@ -124,7 +132,7 @@
         "data_description": {
           "read_timeout": "How long to wait for module status during a poll, setup, or relay check.",
           "stale_after": "How long to show the last known state during missed polls before marking a channel unavailable.",
-          "writable_relays": "Choose which relay channels Home Assistant can control."
+          "writable_relays": "Select the relays to show as switches under Controls on the module's device page. You can also use the Set relay action."
         }
       }
     },

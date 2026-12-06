@@ -40,6 +40,7 @@ from custom_components.tis_smartbus.const import (
 from custom_components.tis_smartbus.coordinator import TISCoordinator
 from custom_components.tis_smartbus.gateway import TISGatewayClient
 from custom_components.tis_smartbus.sensor import TISOutputLevel
+from custom_components.tis_smartbus.switch import async_setup_entry as async_setup_switches
 
 HOST = "192.0.2.1"
 NEW_HOST = "192.0.2.2"
@@ -194,7 +195,64 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(relay.unique_id, relay_unique_id)
         self.assertEqual(relay.extra_state_attributes, {"writable": False})
 
-    async def test_migration_preserves_sensor_id_and_transfers_legacy_relay_name(self) -> None:
+    async def test_native_switch_tracks_confirmed_state_and_is_removed_on_revoke(self) -> None:
+        await self.async_load_registries()
+        self.entry.runtime_data = self.coordinator
+        await self.coordinator.async_config_entry_first_refresh()
+        module = self.coordinator.modules[1]
+        sensor = TISOutputLevel(self.coordinator, module, 1)
+        registry = entity_registry.async_get(self.hass)
+        sensor_entry = registry.async_get_or_create("sensor", DOMAIN, sensor.unique_id, config_entry=self.entry)
+        registry.async_update_entity(sensor_entry.entity_id, name="Kitchen lights")
+
+        add_switches = Mock()
+        await async_setup_switches(self.hass, self.entry, add_switches)
+        (switch,) = add_switches.call_args.args[0]
+        switch_entry = registry.async_get_or_create("switch", DOMAIN, switch.unique_id, config_entry=self.entry)
+        self.assertEqual(switch.translation_key, "named_relay")
+        self.assertEqual(switch.translation_placeholders, {"name": "Kitchen lights", "channel": "1"})
+        self.assertEqual(switch.device_info, sensor.device_info)
+        self.assertTrue(switch.available)
+        self.assertFalse(switch.is_on)
+
+        self.gateway.write_output_and_read_levels.return_value = [100]
+        await switch.async_toggle()
+        self.assertTrue(switch.is_on)
+        self.assertEqual(sensor.native_value, "on")
+        self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 5.0)
+
+        self.gateway.read_outputs.return_value = {RELAY: [100]}
+        self.gateway.write_output_and_read_levels.return_value = [0]
+        await switch.async_toggle()
+        self.assertFalse(switch.is_on)
+        self.assertEqual(sensor.native_value, "off")
+        self.gateway.write_output_and_read_levels.assert_awaited_with(RELAY, 1, 0, 5.0)
+        self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
+
+        self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, CONF_WRITABLE_RELAYS: []})
+        self.assertFalse(switch.available)
+        with self.assertRaises(ServiceValidationError):
+            await switch.async_turn_on()
+        self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
+
+        add_switches.reset_mock()
+        await async_setup_switches(self.hass, self.entry, add_switches)
+        add_switches.assert_called_once_with([])
+        self.assertIsNone(registry.async_get(switch_entry.entity_id))
+        self.assertEqual(registry.async_get(sensor_entry.entity_id).name, "Kitchen lights")
+        self.assertEqual(sensor.native_value, "off")
+
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, CONF_WRITABLE_RELAYS: [RELAY_KEY]},
+        )
+        await async_setup_switches(self.hass, self.entry, add_switches)
+        (restored_switch,) = add_switches.call_args.args[0]
+        restored_entry = registry.async_get_or_create(
+            "switch", DOMAIN, restored_switch.unique_id, config_entry=self.entry,
+        )
+        self.assertEqual(restored_entry.entity_id, switch_entry.entity_id)
+
+    async def test_migration_preserves_entity_ids_and_transfers_legacy_relay_name(self) -> None:
         await self.async_load_registries()
         registry = entity_registry.async_get(self.hass)
         module_id = f"{self.entry.entry_id}:1.3"
@@ -205,7 +263,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertTrue(await async_migrate_entry(self.hass, self.entry))
         self.assertEqual(self.entry.minor_version, 3)
         self.assertEqual(self.entry.title, "TIS SmartBus Gateway")
-        self.assertIsNone(registry.async_get(switch.entity_id))
+        self.assertEqual(registry.async_get(switch.entity_id).name, "Kitchen lights")
         self.assertEqual(registry.async_get(sensor.entity_id).name, "Kitchen lights")
         self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [RELAY_KEY])
 

@@ -10,7 +10,7 @@ TIS SmartBus is a community Home Assistant integration for reading digital conta
 
 - Digital input states from TIS-4DL-IN and Luna-TFT43 modules.
 - On/off status for relay outputs and percentage levels for other outputs that report channel status.
-- A **TIS SmartBus: Set relay** action for individually approved relay channels. Each change is confirmed against the reported output level.
+- Native switches and a **TIS SmartBus: Set relay** action for individually approved relay channels. Each change is confirmed against the reported output level.
 
 Requires Home Assistant **2026.12.0** or later.
 
@@ -28,56 +28,29 @@ For manual installation, copy the `tis_smartbus` folder into `custom_components`
 1. Open **Settings → Devices & services → Add integration** and select **TIS SmartBus**.
 2. Enter the IPv4 address of your TIS IP gateway. Leave the module list blank to scan, or enter known `subnet.device` addresses separated by commas or spaces, for example `1.10, 1.11`.
 3. Verify the displayed input states and output levels. To add modules or change the gateway address later, use **Reconfigure** on the existing entry.
-4. To control a relay, verify the physical load and its channel number. Open the integration options and select the channel under **Writable relay channels**. The picker shows the sensor name alongside the module address and channel number, for example **Kitchen lights · 1.3, channel 8**.
+4. To control a relay, verify the physical load and its channel number. Open the integration options and select the channel under **Writable relay channels**. The picker shows the sensor name alongside the module address and channel number, for example **Kitchen lights · 1.3, channel 8**. After saving, open the module's device page and use the toggle under **Controls**.
 
 Use one TIS SmartBus entry per Home Assistant instance. The gateway and Home Assistant need a route for UDP port `6000` requests and replies. A Linux Home Assistant Container can use host networking. Close any TIS diagnostic tool using port `6000` on the same host before loading the integration.
 
 ## Relay control and recovery
 
-Setup and polling read state from the gateway. To control an approved channel, run **TIS SmartBus: Set relay** (`tis_smartbus.set_relay`) and target its sensor. The action sends the requested on or off level and checks the result. If confirmation is missing, check the current state before issuing another command. Polling resumes state updates as soon as a valid reply is received.
+The switch and status sensor both use the state reported by the gateway. Automations can target the switch or run **TIS SmartBus: Set relay** (`tis_smartbus.set_relay`) against the sensor. Both commands send the requested on or off level and verify the result. If confirmation is missing, check the current state before issuing another command. Polling resumes state updates as soon as a valid reply is received.
 
-If you upgraded from a version that used switches, update switch actions in your automations to call `tis_smartbus.set_relay`. Relay sensors keep their entity IDs and now report `on` or `off`.
+To withdraw write access, deselect the channel in **Writable relay channels**. Home Assistant removes its switch and continues to report the channel's On/Off state via the sensor.
 
-To withdraw write access, clear the writable relay selection in the integration options. To stop polling, disable the entry in **Settings → Devices & services**. To uninstall, remove the entry and uninstall the repository from the Marketplace, then follow the restart prompt.
+To stop polling, disable the entry in **Settings → Devices & services**. To uninstall, remove the entry and uninstall the repository from the Marketplace, then follow the restart prompt.
 
 ### Dashboard example
 
-Add a **Manual** card to your Home Assistant dashboard and paste this YAML. Replace `sensor.tis_relay_8` throughout with the relay sensor’s entity ID. The card shows the sensor’s current name and status. The buttons appear when the channel is writable and its state is available. Copy the card for each relay you want to display.
+Edit your dashboard, add a **Tile** card, and select the relay's switch entity. Under **Features → Add feature**, select **Toggle** and save. The tile shows the relay's state next to its toggle.
+
+For a **Manual** card, paste the following YAML and replace `switch.tis_relay_8` with your switch's entity ID.
 
 ```yaml
-type: vertical-stack
-cards:
-  - type: tile
-    entity: sensor.tis_relay_8
-  - type: conditional
-    conditions:
-      - condition: template
-        value_template: >-
-          {{ state_attr('sensor.tis_relay_8', 'writable') == true
-             and has_value('sensor.tis_relay_8') }}
-    card:
-      type: horizontal-stack
-      cards:
-        - type: button
-          name: Turn on
-          icon: mdi:power-on
-          tap_action:
-            action: perform-action
-            perform_action: tis_smartbus.set_relay
-            target:
-              entity_id: sensor.tis_relay_8
-            data:
-              state: "on"
-        - type: button
-          name: Turn off
-          icon: mdi:power-off
-          tap_action:
-            action: perform-action
-            perform_action: tis_smartbus.set_relay
-            target:
-              entity_id: sensor.tis_relay_8
-            data:
-              state: "off"
+type: tile
+entity: switch.tis_relay_8
+features:
+  - type: toggle
 ```
 
 ## License
