@@ -289,6 +289,7 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
                 raise OSError("The configured TIS gateway address changed")
             if entry.state is ConfigEntryState.LOADED and entry.runtime_data.host == host:
                 async with entry.runtime_data.async_gateway() as gateway:
+                    await gateway.connect()
                     yield gateway
             elif entry.state is ConfigEntryState.SETUP_RETRY:
                 # The failed setup released the socket. Probe while the next retry waits.

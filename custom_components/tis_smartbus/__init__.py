@@ -6,10 +6,11 @@ from asyncio import CancelledError
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-from .const import DOMAIN, GATEWAY_NAME, SERVICE_SET_RELAY
+from .const import CONF_MODULES, CONF_WRITABLE_RELAYS, DOMAIN, GATEWAY_NAME, SERVICE_SET_RELAY
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.device_registry import DeviceEntry
     from homeassistant.helpers.typing import ConfigType
 
     from .coordinator import TISConfigEntry
@@ -82,4 +83,30 @@ async def async_unload_entry(hass: HomeAssistant, entry: TISConfigEntry) -> bool
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     await entry.runtime_data.async_shutdown()
+    return True
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: TISConfigEntry, device_entry: DeviceEntry,
+) -> bool:
+    """Remove a module and its relay approvals before Home Assistant deletes the device."""
+    coordinator = await hass.async_add_executor_job(import_module, ".coordinator", __package__)
+    modules = entry.data[CONF_MODULES]
+    for index, data in enumerate(modules):
+        module = coordinator.Module(**data)
+        if module.device_identifier(entry.entry_id) in device_entry.identifiers:
+            break
+    else:
+        return False
+
+    options = dict(entry.options)
+    if CONF_WRITABLE_RELAYS in options:
+        options[CONF_WRITABLE_RELAYS] = [
+            key for key in options[CONF_WRITABLE_RELAYS] if key.rpartition(":")[0] != module.address_text
+        ]
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_MODULES: modules[:index] + modules[index + 1:]}, options=options,
+    )
+    if not entry.disabled_by:
+        hass.config_entries.async_schedule_reload(entry.entry_id)
     return True

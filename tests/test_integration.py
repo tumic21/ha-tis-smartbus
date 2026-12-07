@@ -24,7 +24,7 @@ from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.storage import Store
 from tis_smartbus import Category, DiscoveredDevice, lookup
 
-from custom_components.tis_smartbus import async_migrate_entry, async_setup
+from custom_components.tis_smartbus import async_migrate_entry, async_remove_config_entry_device, async_setup
 from custom_components.tis_smartbus.binary_sensor import TISInput
 from custom_components.tis_smartbus.config_flow import TISConfigFlow, TISOptionsFlow
 from custom_components.tis_smartbus.const import (
@@ -55,6 +55,9 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         config_dir = self.enterContext(TemporaryDirectory())
         self.hass = HomeAssistant(config_dir)
         self.hass.config_entries = ConfigEntries(self.hass, {})
+        device_registry.async_setup(self.hass)
+        with patch.object(Store, "async_load", return_value=None):
+            await device_registry.async_load(self.hass)
         self.gateway = create_autospec(TISGatewayClient, instance=True)
         self.gateway.__aenter__.return_value = self.gateway
         self.gateway.read_inputs.return_value = {INPUT: ["closed"]}
@@ -99,15 +102,98 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         return flow
 
     async def async_load_registries(self) -> None:
-        device_registry.async_setup(self.hass)
         with patch.object(Store, "async_load", return_value=None):
             await gather(
                 self.hass.config_entries.async_initialize(),
-                device_registry.async_load(self.hass),
                 entity_registry.async_load(self.hass),
             )
         with patch.object(self.hass.config_entries, "async_setup", return_value=True):
             await self.hass.config_entries.async_add(self.entry)
+
+    async def test_disabled_modules_are_skipped_until_enabled(self) -> None:
+        await self.async_load_registries()
+        registry = device_registry.async_get(self.hass)
+        input_device, relay_device = (
+            registry.async_get_or_create(
+                config_entry_id=self.entry.entry_id,
+                identifiers={module.device_identifier(self.entry.entry_id)},
+            )
+            for module in self.coordinator.modules
+        )
+        await self.coordinator.async_config_entry_first_refresh()
+        self.assertIn(RELAY, self.coordinator.data.outputs)
+
+        registry.async_update_device(relay_device.id, disabled_by=device_registry.DeviceEntryDisabler.USER)
+        self.gateway.read_outputs.reset_mock()
+        self.gateway.read_outputs.return_value = {}
+        await self.coordinator.async_refresh()
+        self.gateway.read_outputs.assert_awaited_once_with([], 5.0)
+        self.assertNotIn(RELAY, self.coordinator.data.outputs)
+        self.assertIn(INPUT, self.coordinator.data.inputs)
+        with self.assertRaises(ServiceValidationError):
+            await self.coordinator.async_set_relay(RELAY, 1, True)
+        self.gateway.read_outputs.assert_awaited_once()
+        self.gateway.write_output_and_read_levels.assert_not_awaited()
+
+        registry.async_update_device(input_device.id, disabled_by=device_registry.DeviceEntryDisabler.USER)
+        self.gateway.reset_mock()
+        await self.coordinator.async_refresh()
+        self.assertTrue(self.coordinator.last_update_success)
+        self.assertEqual(self.coordinator.data.inputs, {})
+        self.assertEqual(self.coordinator.data.outputs, {})
+        self.gateway.connect.assert_not_awaited()
+        self.gateway.read_inputs.assert_not_awaited()
+        self.gateway.read_outputs.assert_not_awaited()
+
+        registry.async_update_device(relay_device.id, disabled_by=None)
+        self.gateway.read_inputs.return_value = {}
+        self.gateway.read_outputs.return_value = {RELAY: [100]}
+        await self.coordinator.async_refresh()
+        self.gateway.read_inputs.assert_awaited_once_with([], 5.0)
+        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0)
+        self.assertEqual(self.coordinator.data.outputs[RELAY].values, (100,))
+
+    async def test_delete_module_updates_inventory_and_revokes_relay_approval(self) -> None:
+        await self.async_load_registries()
+        self.coordinator.register_gateway()
+        registry = device_registry.async_get(self.hass)
+        input_device, relay_device = (
+            registry.async_get_or_create(
+                config_entry_id=self.entry.entry_id,
+                identifiers={module.device_identifier(self.entry.entry_id)},
+            )
+            for module in self.coordinator.modules
+        )
+        registry.async_update_device(relay_device.id, disabled_by=device_registry.DeviceEntryDisabler.USER)
+        relay_device = registry.async_get(relay_device.id)
+        gateway_device = registry.async_get(self.coordinator.gateway_device_id)
+
+        with patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry:
+            self.assertFalse(await async_remove_config_entry_device(self.hass, self.entry, gateway_device))
+            reload_entry.assert_not_called()
+            self.assertTrue(await async_remove_config_entry_device(self.hass, self.entry, relay_device))
+            reload_entry.assert_called_once_with(self.entry.entry_id)
+
+        self.assertEqual([module.address for module in self.coordinator.modules], [INPUT])
+        self.assertEqual(self.entry.options, {CONF_WRITABLE_RELAYS: [], "other_option": True})
+        registry.async_remove_device(relay_device.id)
+        self.gateway.read_outputs.return_value = {}
+        await self.coordinator.async_config_entry_first_refresh()
+        self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0)
+        self.gateway.read_outputs.assert_awaited_once_with([], 5.0)
+
+        with patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry:
+            self.assertTrue(await async_remove_config_entry_device(self.hass, self.entry, input_device))
+            reload_entry.assert_called_once_with(self.entry.entry_id)
+        self.assertEqual(self.entry.data[CONF_MODULES], [])
+        coordinator = TISCoordinator(self.hass, self.entry)
+        self.addAsyncCleanup(coordinator.async_shutdown)
+        self.gateway.reset_mock()
+        await coordinator.async_config_entry_first_refresh()
+        self.assertTrue(coordinator.last_update_success)
+        self.gateway.connect.assert_not_awaited()
+        self.gateway.read_inputs.assert_not_awaited()
+        self.gateway.read_outputs.assert_not_awaited()
 
     async def test_gateway_change_requires_reapproval(self) -> None:
         await self.async_load_registries()

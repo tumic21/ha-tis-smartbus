@@ -84,6 +84,9 @@ class Module:
     def relay_key(self, channel: int) -> str:
         return f"{self.address_text}:{channel}"
 
+    def device_identifier(self, entry_id: str) -> tuple[str, str]:
+        return DOMAIN, f"{entry_id}:{self.address_text}"
+
     def channel_unique_id(self, entry_id: str, direction: str, channel: int) -> str:
         return f"{entry_id}:{self.address_text}:{direction}:{channel}"
 
@@ -116,11 +119,13 @@ def merge_readings[T: (str, int)](
     observed_since: float,
     stale_after: float,
 ) -> dict[BusAddress, Reading[T]]:
-    return previous | {
-        address: Reading(tuple(values), observed_since, stale_after)
-        for address, values in fresh.items()
-        if values is not None
-    }
+    readings = {}
+    for address, values in fresh.items():
+        if values is not None:
+            readings[address] = Reading(tuple(values), observed_since, stale_after)
+        elif address in previous:
+            readings[address] = previous[address]
+    return readings
 
 
 class TISCoordinator(DataUpdateCoordinator[GatewayData]):
@@ -131,21 +136,29 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         self.entry_id = entry.entry_id
         self.gateway_device_id: str | None = None
         self.host = entry.data[CONF_HOST]
-        self.modules = tuple(Module(**data) for data in entry.data[CONF_MODULES])
         self._entry = entry
         self._read_timeout = entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT)
         self._stale_after = entry.options.get(CONF_STALE_AFTER, STALE_AFTER)
-        self._modules_by_address = {module.address: module for module in self.modules}
-        self._input_addresses = [module.address for module in self.modules if module.input_count]
-        self._output_addresses = [module.address for module in self.modules if module.output_count]
+        self._device_registry = device_registry.async_get(hass)
         self._gateway = TISGatewayClient(self.host)
         self._poll_lock = asyncio.Lock()
         self._expiry: asyncio.TimerHandle | None = None
         self._stopping = False
 
+    @property
+    def modules(self) -> tuple[Module, ...]:
+        """Read the saved inventory so deletions take effect before the reload."""
+        return tuple(Module(**data) for data in self._entry.data[CONF_MODULES])
+
+    def _module_is_disabled(self, module: Module) -> bool:
+        device = self._device_registry.async_get_device_by_identifier(
+            module.device_identifier(self.entry_id), self.entry_id,
+        )
+        return device is not None and device.disabled
+
     def register_gateway(self) -> None:
         """Create the parent device before registering module entities."""
-        gateway = device_registry.async_get(self.hass).async_get_or_create(
+        gateway = self._device_registry.async_get_or_create(
             config_entry_id=self.entry_id,
             identifiers={(DOMAIN, self.entry_id)},
             manufacturer=MANUFACTURER,
@@ -155,12 +168,11 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
 
     @asynccontextmanager
     async def async_gateway(self) -> AsyncIterator[TISGatewayClient]:
-        """Borrow the active gateway socket for a read or discovery pass."""
+        """Reserve the gateway while polling or probing modules."""
         async with self._poll_lock:
             if self._stopping:
                 raise OSError("TIS gateway is shutting down")
             try:
-                await self._gateway.connect()
                 yield self._gateway
             except OSError:
                 await self._gateway.close()
@@ -169,13 +181,24 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
     async def _async_update_data(self) -> GatewayData:
         try:
             async with self.async_gateway() as gateway:
+                modules = [module for module in self.modules if not self._module_is_disabled(module)]
+                input_addresses = [module.address for module in modules if module.input_count]
+                output_addresses = [module.address for module in modules if module.output_count]
+                if not input_addresses and not output_addresses:
+                    return GatewayData({}, {})
+
+                await gateway.connect()
                 # A slow module must not extend the freshness of earlier replies.
                 started_at = monotonic()
                 inputs, outputs = await asyncio.gather(
-                    gateway.read_inputs(self._input_addresses, self._read_timeout),
-                    gateway.read_outputs(self._output_addresses, self._read_timeout),
+                    gateway.read_inputs(input_addresses, self._read_timeout),
+                    gateway.read_outputs(output_addresses, self._read_timeout),
                 )
                 previous = self.data or GatewayData({}, {})
+                readings = GatewayData(
+                    merge_readings(previous.inputs, inputs, started_at, self._stale_after),
+                    merge_readings(previous.outputs, outputs, started_at, self._stale_after),
+                )
                 received_status = any(
                     values is not None for replies in (inputs, outputs) for values in replies.values()
                 )
@@ -183,14 +206,11 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     now = monotonic()
                     if not any(
                         reading.expires_at > now
-                        for readings in (previous.inputs, previous.outputs)
-                        for reading in readings.values()
+                        for channel_readings in (readings.inputs, readings.outputs)
+                        for reading in channel_readings.values()
                     ):
                         raise UpdateFailed(f"No module status replies from {self.host} over UDP/{DEFAULT_PORT}")
-                return GatewayData(
-                    merge_readings(previous.inputs, inputs, started_at, self._stale_after),
-                    merge_readings(previous.outputs, outputs, started_at, self._stale_after),
-                )
+                return readings
         except OSError as error:
             raise UpdateFailed(f"Could not read {self.host} over UDP/{DEFAULT_PORT}: {error}") from error
 
@@ -222,6 +242,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         return (
             not self._stopping
             and self.host == self._entry.data[CONF_HOST]
+            and not self._module_is_disabled(module)
             and channel in module.output_channels()
             and module.relay_key(channel) in self._entry.options.get(CONF_WRITABLE_RELAYS, ())
         )
@@ -247,10 +268,10 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
 
     async def async_set_relay(self, address: BusAddress, channel: int, on: bool) -> None:
         """Verify the approved target, write once, and publish the confirmed status."""
-        module = self._modules_by_address.get(address)
         placeholders = {"address": f"{address[0]}.{address[1]}", "channel": str(channel)}
         level = 100 if on else 0
         async with self._poll_lock:
+            module = next((module for module in self.modules if module.address == address), None)
             if module is None or not self.relay_is_approved(module, channel):
                 raise ServiceValidationError(
                     translation_domain=DOMAIN, translation_key="relay_not_enabled",

@@ -8,7 +8,7 @@ from time import monotonic
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, MANUFACTURER
+from .const import MANUFACTURER
 from .coordinator import GatewayData, Module, Reading, TISCoordinator, format_module_name
 from .gateway import BusAddress
 
@@ -30,11 +30,10 @@ class TISChannelEntity[T: (str, int)](CoordinatorEntity[TISCoordinator]):
         self._address = module.address
         self._channel_index = channel - 1
         self._readings = readings
-        device_id = f"{coordinator.entry_id}:{module.address_text}"
         self._attr_unique_id = module.channel_unique_id(coordinator.entry_id, direction, channel)
         self._attr_translation_placeholders = {"channel": str(channel)}
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, device_id)},
+            identifiers={module.device_identifier(coordinator.entry_id)},
             name=format_module_name(module.address_text, module.name, module.model),
             manufacturer=MANUFACTURER,
             model=module.model,
