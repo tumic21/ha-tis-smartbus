@@ -242,7 +242,6 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         return (
             not self._stopping
             and self.host == self._entry.data[CONF_HOST]
-            and not self._module_is_disabled(module)
             and channel in module.output_channels()
             and module.relay_key(channel) in self._entry.options.get(CONF_WRITABLE_RELAYS, ())
         )
@@ -272,7 +271,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         level = 100 if on else 0
         async with self._poll_lock:
             module = next((module for module in self.modules if module.address == address), None)
-            if module is None or not self.relay_is_approved(module, channel):
+            if module is None or self._module_is_disabled(module) or not self.relay_is_approved(module, channel):
                 raise ServiceValidationError(
                     translation_domain=DOMAIN, translation_key="relay_not_enabled",
                     translation_placeholders=placeholders,
@@ -299,7 +298,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     translation_domain=DOMAIN, translation_key="relay_module_changed",
                     translation_placeholders=placeholders,
                 )
-            if not self.relay_is_approved(module, channel):
+            if self._module_is_disabled(module) or not self.relay_is_approved(module, channel):
                 raise ServiceValidationError(
                     translation_domain=DOMAIN, translation_key="relay_not_enabled",
                     translation_placeholders=placeholders,

@@ -281,6 +281,34 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(relay.unique_id, relay_unique_id)
         self.assertEqual(relay.extra_state_attributes, {"writable": False})
 
+    async def test_disabled_module_keeps_approved_switch_on_reload(self) -> None:
+        await self.async_load_registries()
+        self.entry.runtime_data = self.coordinator
+        module = self.coordinator.modules[1]
+        devices = device_registry.async_get(self.hass)
+        device = devices.async_get_or_create(
+            config_entry_id=self.entry.entry_id,
+            identifiers={module.device_identifier(self.entry.entry_id)},
+        )
+        registry = entity_registry.async_get(self.hass)
+        switch_entry = registry.async_get_or_create(
+            "switch", DOMAIN, module.channel_unique_id(self.entry.entry_id, "relay", 1),
+            config_entry=self.entry, device_id=device.id,
+        )
+        registry.async_update_entity(switch_entry.entity_id, name="Kitchen lights")
+
+        devices.async_update_device(device.id, disabled_by=device_registry.DeviceEntryDisabler.USER)
+        add_switches = Mock()
+        await async_setup_switches(self.hass, self.entry, add_switches)
+
+        self.assertEqual(registry.async_get(switch_entry.entity_id).name, "Kitchen lights")
+        (switch,) = add_switches.call_args.args[0]
+        self.assertEqual(switch.unique_id, switch_entry.unique_id)
+        with self.assertRaises(ServiceValidationError):
+            await switch.async_turn_on()
+        self.gateway.read_outputs.assert_not_awaited()
+        self.gateway.write_output_and_read_levels.assert_not_awaited()
+
     async def test_native_switch_tracks_confirmed_state_and_is_removed_on_revoke(self) -> None:
         await self.async_load_registries()
         self.entry.runtime_data = self.coordinator
