@@ -57,7 +57,11 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.hass.config_entries = ConfigEntries(self.hass, {})
         device_registry.async_setup(self.hass)
         with patch.object(Store, "async_load", return_value=None):
-            await device_registry.async_load(self.hass)
+            await gather(
+                self.hass.config_entries.async_initialize(),
+                device_registry.async_load(self.hass),
+                entity_registry.async_load(self.hass),
+            )
         self.gateway = create_autospec(TISGatewayClient, instance=True)
         self.gateway.__aenter__.return_value = self.gateway
         self.gateway.read_inputs.return_value = {INPUT: ["closed"]}
@@ -101,17 +105,12 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         flow.context = {"source": source, "entry_id": self.entry.entry_id}
         return flow
 
-    async def async_load_registries(self) -> None:
-        with patch.object(Store, "async_load", return_value=None):
-            await gather(
-                self.hass.config_entries.async_initialize(),
-                entity_registry.async_load(self.hass),
-            )
+    async def async_register_entry(self) -> None:
         with patch.object(self.hass.config_entries, "async_setup", return_value=True):
             await self.hass.config_entries.async_add(self.entry)
 
     async def test_disabled_modules_are_skipped_until_enabled(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         registry = device_registry.async_get(self.hass)
         input_device, relay_device = (
             registry.async_get_or_create(
@@ -153,8 +152,82 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0)
         self.assertEqual(self.coordinator.data.outputs[RELAY].values, (100,))
 
+    async def test_polling_follows_enabled_input_and_output_entities(self) -> None:
+        await self.async_register_entry()
+        input_module, relay_module = self.entry.data[CONF_MODULES]
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={**self.entry.data, CONF_MODULES: [input_module, {**relay_module, "input_count": 1}]},
+        )
+        module = self.coordinator.modules[1]
+        registry = entity_registry.async_get(self.hass)
+        input_entry, sensor_entry, switch_entry = (
+            registry.async_get_or_create(
+                domain, DOMAIN, module.channel_unique_id(self.entry.entry_id, direction, 1),
+                config_entry=self.entry, disabled_by=disabled_by,
+            )
+            for domain, direction, disabled_by in (
+                ("binary_sensor", "input", entity_registry.RegistryEntryDisabler.USER),
+                ("sensor", "output", entity_registry.RegistryEntryDisabler.USER),
+                ("switch", "relay", None),
+            )
+        )
+        self.gateway.read_inputs.side_effect = lambda addresses, _: {address: ["closed"] for address in addresses}
+        self.gateway.read_outputs.side_effect = lambda addresses, _: {address: [100] for address in addresses}
+        await self.coordinator.async_config_entry_first_refresh()
+        self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0)
+        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0)
+
+        registry.async_update_entity(switch_entry.entity_id, disabled_by=entity_registry.RegistryEntryDisabler.USER)
+        self.gateway.reset_mock()
+        await self.coordinator.async_refresh()
+        self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0)
+        self.gateway.read_outputs.assert_awaited_once_with([], 5.0)
+        self.assertEqual(self.coordinator.data.outputs, {})
+
+        registry.async_update_entity(input_entry.entity_id, disabled_by=None)
+        registry.async_update_entity(sensor_entry.entity_id, disabled_by=None)
+        self.gateway.reset_mock()
+        await self.coordinator.async_refresh()
+        self.gateway.read_inputs.assert_awaited_once_with([INPUT, RELAY], 5.0)
+        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0)
+
+    async def test_options_verify_relays_without_enabled_outputs(self) -> None:
+        await self.async_register_entry()
+        self.hass.config_entries.async_update_entry(self.entry, options={CONF_WRITABLE_RELAYS: []})
+        module = self.coordinator.modules[1]
+        entity_registry.async_get(self.hass).async_get_or_create(
+            "sensor", DOMAIN, module.channel_unique_id(self.entry.entry_id, "output", 1),
+            config_entry=self.entry, disabled_by=entity_registry.RegistryEntryDisabler.USER,
+        )
+        device_type = self.gateway.device_type_at.return_value
+        self.gateway.device_type_at.return_value = None
+        self.gateway.read_outputs.side_effect = lambda addresses, _: {address: [0] for address in addresses}
+        await self.coordinator.async_config_entry_first_refresh()
+        self.gateway.read_outputs.assert_awaited_once_with([], 5.0)
+        self.entry.runtime_data = self.coordinator
+        self.entry._async_set_state(self.hass, ConfigEntryState.LOADED, None)
+
+        def read_relay(addresses, _):
+            self.gateway.device_type_at.return_value = device_type
+            return {address: [0] for address in addresses}
+
+        self.gateway.read_outputs.reset_mock()
+        self.gateway.read_outputs.side_effect = read_relay
+        flow = TISOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "options-flow"
+        form = await flow.async_step_init()
+        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0)
+        selector = next(
+            selector for key, selector in form["data_schema"].schema.items()
+            if key.schema == CONF_WRITABLE_RELAYS
+        )
+        self.assertEqual([option["value"] for option in selector.config["options"]], [RELAY_KEY])
+
     async def test_delete_module_updates_inventory_and_revokes_relay_approval(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         self.coordinator.register_gateway()
         registry = device_registry.async_get(self.hass)
         input_device, relay_device = (
@@ -196,7 +269,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.gateway.read_outputs.assert_not_awaited()
 
     async def test_gateway_change_requires_reapproval(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         options_flow = TISOptionsFlow()
         options_flow.hass = self.hass
         options_flow.handler = self.entry.entry_id
@@ -246,7 +319,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
 
     async def test_relay_action_targets_the_same_sensor_after_permission_changes(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         await self.coordinator.async_config_entry_first_refresh()
         relay = TISOutputLevel(self.coordinator, self.coordinator.modules[1], 1)
         relay.hass = self.hass
@@ -282,7 +355,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(relay.extra_state_attributes, {"writable": False})
 
     async def test_disabled_module_keeps_approved_switch_on_reload(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         self.entry.runtime_data = self.coordinator
         module = self.coordinator.modules[1]
         devices = device_registry.async_get(self.hass)
@@ -310,7 +383,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.gateway.write_output_and_read_levels.assert_not_awaited()
 
     async def test_native_switch_tracks_confirmed_state_and_is_removed_on_revoke(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         self.entry.runtime_data = self.coordinator
         await self.coordinator.async_config_entry_first_refresh()
         module = self.coordinator.modules[1]
@@ -367,7 +440,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(restored_entry.entity_id, switch_entry.entity_id)
 
     async def test_migration_preserves_entity_ids_and_transfers_legacy_relay_name(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         registry = entity_registry.async_get(self.hass)
         module_id = f"{self.entry.entry_id}:1.3"
         sensor = registry.async_get_or_create("sensor", DOMAIN, f"{module_id}:output:1", config_entry=self.entry)
@@ -382,7 +455,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [RELAY_KEY])
 
     async def test_gateway_rename_preserves_custom_entry_and_device_names(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         self.hass.config_entries.async_update_entry(self.entry, minor_version=2, title="Main gateway")
         registry = device_registry.async_get(self.hass)
         gateway = registry.async_get_or_create(
@@ -443,7 +516,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         reload_entry.assert_called_once_with(self.entry.entry_id)
 
     async def test_writable_relay_labels_use_current_sensor_names_and_physical_channels(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         flow = TISOptionsFlow()
         flow.hass = self.hass
         flow.handler = self.entry.entry_id
@@ -474,7 +547,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         )
 
     async def test_saved_timings_apply_to_polling_and_relay_status(self) -> None:
-        await self.async_load_registries()
+        await self.async_register_entry()
         entries = self.hass.config_entries
         with (
             patch.object(entries.options, "async_create_flow", return_value=TISOptionsFlow()),

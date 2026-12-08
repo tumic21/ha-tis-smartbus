@@ -497,6 +497,10 @@ class TISOptionsFlow(OptionsFlowWithReload):
             return self.async_abort(reason="gateway_changed")
         self._approval_host = host
         coordinator = entry.runtime_data if entry.state is ConfigEntryState.LOADED else None
+        if user_input is None and coordinator is not None and coordinator.host == host:
+            await coordinator.async_verify_unpolled_relays()
+            if entry.data[CONF_HOST] != host:
+                return self.async_abort(reason="gateway_changed")
         approved = entry.options.get(CONF_WRITABLE_RELAYS, ())
         registry = entity_registry.async_get(self.hass)
         choices = []

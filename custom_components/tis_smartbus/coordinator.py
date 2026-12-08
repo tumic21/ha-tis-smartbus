@@ -15,7 +15,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers import device_registry
+from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from tis_smartbus import DEFAULT_PORT, Category, lookup
 
@@ -140,6 +140,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         self._read_timeout = entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT)
         self._stale_after = entry.options.get(CONF_STALE_AFTER, STALE_AFTER)
         self._device_registry = device_registry.async_get(hass)
+        self._entity_registry = entity_registry.async_get(hass)
         self._gateway = TISGatewayClient(self.host)
         self._poll_lock = asyncio.Lock()
         self._expiry: asyncio.TimerHandle | None = None
@@ -155,6 +156,26 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             module.device_identifier(self.entry_id), self.entry_id,
         )
         return device is not None and device.disabled
+
+    def _channel_is_enabled(self, module: Module, domain: str, direction: str, channel: int) -> bool:
+        unique_id = module.channel_unique_id(self.entry_id, direction, channel)
+        entity_id = self._entity_registry.async_get_entity_id(domain, DOMAIN, unique_id)
+        entity = self._entity_registry.async_get(entity_id) if entity_id is not None else None
+        # Setup polls before Home Assistant registers newly configured entities.
+        return not entity.disabled if entity is not None else not self._entry.pref_disable_new_entities
+
+    def _has_enabled_outputs(self, module: Module) -> bool:
+        return any(
+            self._channel_is_enabled(module, "sensor", "output", channel)
+            for channel in range(1, module.output_count + 1)
+        ) or (
+            module.model in RELAY_MODELS
+            and any(
+                self.relay_is_approved(module, channel)
+                and self._channel_is_enabled(module, "switch", "relay", channel)
+                for channel in module.output_channels()
+            )
+        )
 
     def register_gateway(self) -> None:
         """Create the parent device before registering module entities."""
@@ -182,8 +203,14 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         try:
             async with self.async_gateway() as gateway:
                 modules = [module for module in self.modules if not self._module_is_disabled(module)]
-                input_addresses = [module.address for module in modules if module.input_count]
-                output_addresses = [module.address for module in modules if module.output_count]
+                input_addresses = [
+                    module.address for module in modules
+                    if any(
+                        self._channel_is_enabled(module, "binary_sensor", "input", channel)
+                        for channel in range(1, module.input_count + 1)
+                    )
+                ]
+                output_addresses = [module.address for module in modules if self._has_enabled_outputs(module)]
                 if not input_addresses and not output_addresses:
                     return GatewayData({}, {})
 
@@ -253,6 +280,26 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             and device_type.category == Category.RELAY
             and device_type.model == module.model
         )
+
+    async def async_verify_unpolled_relays(self) -> None:
+        """Check relay models on demand when the options form is opened."""
+        addresses = [
+            module.address for module in self.modules
+            if module.model in RELAY_MODELS
+            and module.output_count
+            and not self._module_is_disabled(module)
+            and not self._has_enabled_outputs(module)
+            and self._gateway.device_type_at(module.address) is None
+        ]
+        if not addresses:
+            return
+
+        try:
+            async with self.async_gateway() as gateway:
+                await gateway.connect()
+                await gateway.read_outputs(addresses, self._read_timeout)
+        except OSError:
+            _LOGGER.debug("Could not verify TIS relay models for options", exc_info=True)
 
     def _publish_output_levels(self, address: BusAddress, levels: list[int] | None) -> None:
         previous = self.data or GatewayData({}, {})
