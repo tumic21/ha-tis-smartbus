@@ -626,11 +626,53 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             self.assertFalse(self.coordinator.last_update_success)
             self.assertIn("No module status replies", logs.output[0])
 
+            self.gateway.reset_mock()
+            clock.return_value = 100 + STALE_AFTER + 1
+            await self.coordinator.async_refresh()
+            self.assertFalse(self.coordinator.last_update_success)
+            self.gateway.connect.assert_not_awaited()
+            self.gateway.read_inputs.assert_not_awaited()
+            self.gateway.read_outputs.assert_not_awaited()
+
+            clock.return_value = 100 + STALE_AFTER + 15
             self.gateway.read_outputs.return_value = {RELAY: [100]}
             await self.coordinator.async_refresh()
             self.assertTrue(self.coordinator.last_update_success)
             self.assertEqual(self.coordinator.data.inputs[INPUT].observed_since, 100)
             self.assertEqual(self.coordinator.data.outputs[RELAY].values, (100,))
+
+    async def test_repeated_misses_back_off_independently_and_reset_on_reply(self) -> None:
+        relay = TISOutputLevel(self.coordinator, self.coordinator.modules[1], 1)
+        with (
+            patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock,
+            patch("custom_components.tis_smartbus.entity.monotonic", side_effect=clock),
+        ):
+            await self.coordinator.async_config_entry_first_refresh()
+            for now, request_outputs, levels in (
+                (105, True, None),
+                (110, True, None),
+                (115, False, None),
+                (125, True, None),
+                (140, False, None),
+                (155, True, None),
+                (160, False, None),
+                (215, True, None),
+                (274, False, None),
+                (275, True, [100]),
+                (280, True, None),
+                (285, True, [100]),
+            ):
+                with self.subTest(now=now):
+                    clock.return_value = now
+                    self.gateway.reset_mock()
+                    self.gateway.read_outputs.side_effect = (
+                        lambda addresses, _, reply=levels: dict.fromkeys(addresses, reply)
+                    )
+                    await self.coordinator.async_refresh()
+                    self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0)
+                    self.gateway.read_outputs.assert_awaited_once_with([RELAY] if request_outputs else [], 5.0)
+                    self.assertEqual(self.coordinator.data.inputs[INPUT].observed_since, now)
+                    self.assertEqual(relay.available, now < 100 + STALE_AFTER or now >= 275)
 
     async def test_partial_timeouts_preserve_other_channels(self) -> None:
         with patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock:

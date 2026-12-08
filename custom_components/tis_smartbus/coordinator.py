@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib.resources import files
@@ -35,6 +35,7 @@ from .gateway import MAX_OUTPUT_CHANNEL, BusAddress, TISGatewayClient
 
 
 _LOGGER = logging.getLogger(__name__)
+_RETRY_DELAYS = (0.0, 15.0, 30.0, 60.0)
 
 # Stored module models let output sensors keep their type while a module is offline.
 _DEVICE_TYPES = json.loads(files("tis_smartbus").joinpath("device_types.json").read_text(encoding="utf-8"))
@@ -113,6 +114,33 @@ class GatewayData:
     outputs: dict[BusAddress, Reading[int]]
 
 
+@dataclass(frozen=True, slots=True)
+class PollRetry:
+    misses: int
+    retry_at: float
+
+
+def _due_addresses(
+    addresses: list[BusAddress], retries: dict[BusAddress, PollRetry], now: float,
+) -> list[BusAddress]:
+    """Forget inactive addresses and select those ready for a status request."""
+    for address in retries.keys() - set(addresses):
+        del retries[address]
+    return [address for address in addresses if address not in retries or retries[address].retry_at <= now]
+
+
+def _record_replies(
+    retries: dict[BusAddress, PollRetry], replies: Mapping[BusAddress, object], finished_at: float,
+) -> None:
+    for address, reply in replies.items():
+        if reply is not None:
+            retries.pop(address, None)
+        else:
+            previous = retries.get(address)
+            misses = min(previous.misses + 1, len(_RETRY_DELAYS)) if previous is not None else 1
+            retries[address] = PollRetry(misses, finished_at + _RETRY_DELAYS[misses - 1])
+
+
 def merge_readings[T: (str, int)](
     previous: dict[BusAddress, Reading[T]],
     fresh: dict[BusAddress, list[T] | None],
@@ -143,6 +171,8 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         self._entity_registry = entity_registry.async_get(hass)
         self._gateway = TISGatewayClient(self.host)
         self._poll_lock = asyncio.Lock()
+        self._input_retries: dict[BusAddress, PollRetry] = {}
+        self._output_retries: dict[BusAddress, PollRetry] = {}
         self._expiry: asyncio.TimerHandle | None = None
         self._stopping = False
 
@@ -211,16 +241,29 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     )
                 ]
                 output_addresses = [module.address for module in modules if self._has_enabled_outputs(module)]
+                started_at = monotonic()
+                due_inputs = _due_addresses(input_addresses, self._input_retries, started_at)
+                due_outputs = _due_addresses(output_addresses, self._output_retries, started_at)
                 if not input_addresses and not output_addresses:
                     return GatewayData({}, {})
 
-                await gateway.connect()
-                # A slow module must not extend the freshness of earlier replies.
-                started_at = monotonic()
-                inputs, outputs = await asyncio.gather(
-                    gateway.read_inputs(input_addresses, self._read_timeout),
-                    gateway.read_outputs(output_addresses, self._read_timeout),
-                )
+                # Keep prior readings during backoff and let them expire normally.
+                inputs: dict[BusAddress, list[str] | None] = dict.fromkeys(input_addresses)
+                outputs: dict[BusAddress, list[int] | None] = dict.fromkeys(output_addresses)
+                if due_inputs or due_outputs:
+                    await gateway.connect()
+                    # A slow module must not extend the freshness of earlier replies.
+                    started_at = monotonic()
+                    input_replies, output_replies = await asyncio.gather(
+                        gateway.read_inputs(due_inputs, self._read_timeout),
+                        gateway.read_outputs(due_outputs, self._read_timeout),
+                    )
+                    finished_at = monotonic()
+                    _record_replies(self._input_retries, input_replies, finished_at)
+                    _record_replies(self._output_retries, output_replies, finished_at)
+                    inputs.update(input_replies)
+                    outputs.update(output_replies)
+
                 previous = self.data or GatewayData({}, {})
                 readings = GatewayData(
                     merge_readings(previous.inputs, inputs, started_at, self._stale_after),
@@ -307,6 +350,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         if levels is None:
             outputs.pop(address, None)
         else:
+            self._output_retries.pop(address, None)
             outputs[address] = Reading(tuple(levels), monotonic(), self._stale_after)
         # A relay update must not postpone the next poll of the other modules.
         self.data = GatewayData(previous.inputs, outputs)
