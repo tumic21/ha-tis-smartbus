@@ -326,6 +326,76 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(listener.call_count, 2)
         self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
 
+    async def test_scheduled_poll_reuses_recent_write_readback_for_one_module(self) -> None:
+        await self.async_register_entry()
+        other = (1, 4)
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={
+                **self.entry.data,
+                CONF_MODULES: [
+                    *self.entry.data[CONF_MODULES],
+                    {"subnet": 1, "device": 4, "input_count": 0, "output_count": 1, "model": RELAY_MODEL},
+                ],
+            },
+        )
+        levels = {RELAY: [0], other: [0]}
+        self.gateway.read_outputs.side_effect = lambda addresses, _, **kwargs: {
+            address: levels[address] for address in addresses
+        }
+        with patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock:
+            await self.coordinator.async_config_entry_first_refresh()
+            clock.return_value = 104.5
+            self.gateway.write_output_and_read_levels.return_value = [100]
+            await self.coordinator.async_set_relay(RELAY, 1, True)
+            levels[RELAY] = [100]
+
+            self.gateway.reset_mock()
+            clock.return_value = 105
+            await self.coordinator._handle_refresh_interval()
+            self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0, should_defer=ANY, on_reply=ANY)
+            self.gateway.read_outputs.assert_awaited_once_with([other], 5.0, should_defer=ANY, on_reply=ANY)
+            self.assertEqual(self.coordinator.data.outputs[RELAY].values, (100,))
+            self.assertEqual(self.coordinator.data.outputs[RELAY].observed_since, 104.5)
+            self.assertEqual(self.coordinator.data.outputs[other].observed_since, 105)
+            self.assertEqual(self.coordinator._output_retries, {})
+
+            self.gateway.reset_mock()
+            clock.return_value = 110
+            await self.coordinator._handle_refresh_interval()
+            self.gateway.read_outputs.assert_awaited_once_with([RELAY, other], 5.0, should_defer=ANY, on_reply=ANY)
+
+            clock.return_value = 114.5
+            self.gateway.write_outputs_and_read_levels.return_value = {RELAY: [0]}
+            await self.coordinator.async_set_relays({(RELAY, 1): False})
+            levels[RELAY] = [0]
+            self.gateway.reset_mock()
+            clock.return_value = 115
+            await self.coordinator._handle_refresh_interval()
+            self.gateway.read_outputs.assert_awaited_once_with([other], 5.0, should_defer=ANY, on_reply=ANY)
+
+            self.gateway.reset_mock()
+            await self.coordinator.async_request_refresh()
+            self.gateway.read_outputs.assert_awaited_once_with([RELAY, other], 5.0, should_defer=ANY, on_reply=ANY)
+
+    async def test_scheduled_poll_reads_module_after_incomplete_write_readback(self) -> None:
+        await self.async_register_entry()
+        input_module, relay_module = self.entry.data[CONF_MODULES]
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={**self.entry.data, CONF_MODULES: [input_module, {**relay_module, "output_count": 2}]},
+        )
+        self.gateway.read_outputs.return_value = {RELAY: [0, 0]}
+        self.gateway.write_output_and_read_levels.return_value = [100]
+        with patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock:
+            await self.coordinator.async_config_entry_first_refresh()
+            clock.return_value = 104.5
+            await self.coordinator.async_set_relay(RELAY, 1, True)
+            self.gateway.read_outputs.reset_mock()
+            clock.return_value = 105
+            await self.coordinator._handle_refresh_interval()
+            self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0, should_defer=ANY, on_reply=ANY)
+
     async def test_relay_command_defers_poll_retries_without_counting_a_miss(self) -> None:
         await self.coordinator.async_config_entry_first_refresh()
         client = TISGatewayClient(HOST)

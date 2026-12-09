@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from importlib.resources import files
 import json
 import logging
@@ -38,6 +39,7 @@ from .gateway import MAX_OUTPUT_CHANNEL, BusAddress, TISGatewayClient
 
 _LOGGER = logging.getLogger(__name__)
 _RETRY_DELAYS = (0.0, 15.0, 30.0, 60.0)
+_WRITE_READ_REUSE_SECONDS = 1.0
 
 # Stored module models let output sensors keep their type while a module is offline.
 _DEVICE_TYPES = json.loads(files("tis_smartbus").joinpath("device_types.json").read_text(encoding="utf-8"))
@@ -119,6 +121,7 @@ class Reading[T: (str, int)]:
     values: tuple[T, ...]
     observed_since: float
     stale_after: float
+    write_confirmed_since: float | None = None
 
     @property
     def expires_at(self) -> float:
@@ -192,6 +195,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         self._switch_batches: dict[BusAddress, _SwitchBatch] = {}
         self._input_retries: dict[BusAddress, PollRetry] = {}
         self._output_retries: dict[BusAddress, PollRetry] = {}
+        self._scheduled_polls: set[asyncio.Task[object]] = set()
         self._expiry: asyncio.TimerHandle | None = None
         self._notifying_group: ChannelGroup | None = None
         self._stopping = False
@@ -267,6 +271,25 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 await self._gateway.close()
                 raise
 
+    async def _handle_refresh_interval(self, now: datetime | None = None) -> None:
+        """Allow scheduled polls to reuse a verified write readback."""
+        task = asyncio.current_task()
+        assert task is not None
+        self._scheduled_polls.add(task)
+        try:
+            await super()._handle_refresh_interval(now)
+        finally:
+            self._scheduled_polls.remove(task)
+
+    def _has_recent_output_confirmation(self, address: BusAddress, now: float) -> bool:
+        reading = self.data.outputs.get(address) if self.data is not None else None
+        return (
+            reading is not None
+            and reading.write_confirmed_since is not None
+            and now - reading.write_confirmed_since < _WRITE_READ_REUSE_SECONDS
+            and reading.expires_at > now + POLL_INTERVAL.total_seconds()
+        )
+
     async def _async_update_data(self) -> GatewayData:
         try:
             async with self.async_gateway() as gateway:
@@ -282,6 +305,11 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 started_at = monotonic()
                 due_inputs = _due_addresses(input_addresses, self._input_retries, started_at)
                 due_outputs = _due_addresses(output_addresses, self._output_retries, started_at)
+                if asyncio.current_task() in self._scheduled_polls:
+                    due_outputs = [
+                        address for address in due_outputs
+                        if not self._has_recent_output_confirmation(address, started_at)
+                    ]
                 if not input_addresses and not output_addresses:
                     return GatewayData({}, {})
 
@@ -433,7 +461,12 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
     def _publish_output_levels(self, address: BusAddress, levels: list[int] | None) -> None:
         self._publish_outputs({address: levels})
 
-    def _publish_outputs(self, replies: Mapping[BusAddress, list[int] | None]) -> None:
+    def _publish_outputs(
+        self,
+        replies: Mapping[BusAddress, list[int] | None],
+        *,
+        confirmed_since: Mapping[BusAddress, float] | None = None,
+    ) -> None:
         previous = self.data or GatewayData({}, {})
         outputs = previous.outputs.copy()
         observed_at = monotonic()
@@ -442,7 +475,10 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 outputs.pop(address, None)
             else:
                 self._output_retries.pop(address, None)
-                outputs[address] = Reading(tuple(levels), observed_at, self._stale_after)
+                outputs[address] = Reading(
+                    tuple(levels), observed_at, self._stale_after,
+                    write_confirmed_since=confirmed_since.get(address) if confirmed_since is not None else None,
+                )
         # A relay update must not postpone the next poll of the other modules.
         self.data = GatewayData(previous.inputs, outputs)
         self.async_update_listeners()
@@ -495,16 +531,24 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     self._publish_outputs(before)
                     return
 
+                # A delayed reply from one module must not make another readback look newer.
+                confirmation_started = monotonic()
                 after = await gateway.write_outputs_and_read_levels(pending, self._read_timeout)
                 confirmations = {address: after.get(address) for address in pending}
-                self._publish_outputs(before | confirmations)
+                confirmed_since = {}
                 failed = []
                 for address, levels in confirmations.items():
                     module = modules[address]
                     matches_model = self.is_relay_module(module)
-                    for channel, level in requested[address].items():
-                        if not matches_model or levels is None or len(levels) < channel or levels[channel - 1] != level:
-                            failed.append(f"{module.address_text}:{channel}")
+                    module_failures = [
+                        f"{module.address_text}:{channel}"
+                        for channel, level in requested[address].items()
+                        if not matches_model or levels is None or len(levels) < channel or levels[channel - 1] != level
+                    ]
+                    failed.extend(module_failures)
+                    if not module_failures and levels is not None and len(levels) >= module.output_count:
+                        confirmed_since[address] = confirmation_started
+                self._publish_outputs(before | confirmations, confirmed_since=confirmed_since)
                 if failed:
                     raise HomeAssistantError(
                         translation_domain=DOMAIN, translation_key="relay_batch_unconfirmed",
@@ -591,6 +635,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 self._publish_output_levels(address, levels)
                 return
 
+            confirmation_started = monotonic()
             try:
                 levels = await self._gateway.write_output_and_read_levels(address, channel, level, self._read_timeout)
             except asyncio.CancelledError:
@@ -605,13 +650,20 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     translation_placeholders=placeholders,
                 ) from error
 
-            self._publish_output_levels(address, levels)
+            matches_model = levels is not None and len(levels) >= channel and self.is_relay_module(module)
+            confirmed_since = {}
+            if (
+                levels is not None and len(levels) >= module.output_count
+                and matches_model and levels[channel - 1] == level
+            ):
+                confirmed_since[address] = confirmation_started
+            self._publish_outputs({address: levels}, confirmed_since=confirmed_since)
             if levels is None or len(levels) < channel:
                 raise HomeAssistantError(
                     translation_domain=DOMAIN, translation_key="relay_unconfirmed",
                     translation_placeholders=placeholders,
                 )
-            if not self.is_relay_module(module):
+            if not matches_model:
                 raise HomeAssistantError(
                     translation_domain=DOMAIN, translation_key="relay_module_changed",
                     translation_placeholders=placeholders,
