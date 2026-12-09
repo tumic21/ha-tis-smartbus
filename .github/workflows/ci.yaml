@@ -48,7 +48,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      contents: read
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Derive version from the workflow run
         id: version
         shell: bash
@@ -59,12 +65,38 @@ jobs:
             --jq '.created_at // error("Missing workflow run creation time")')
           utc_date=$(date -u -d "$created_at" '+%Y%m%d')
           printf 'tag=%s.%s\n' "$utc_date" "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+          printf 'created_at=%s\n' "$created_at" >> "$GITHUB_OUTPUT"
+
+      - name: Create the versioned release commit
+        id: release_commit
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.tag }}
+          RELEASE_CREATED_AT: ${{ steps.version.outputs.created_at }}
+        run: |
+          manifest_path=custom_components/tis_smartbus/manifest.json
+          versioned_manifest="$RUNNER_TEMP/tis-smartbus-manifest.json"
+          jq --arg version "$VERSION" '.version = $version' "$manifest_path" > "$versioned_manifest"
+          cp "$versioned_manifest" "$manifest_path"
+          git add -- "$manifest_path"
+          release_tree=$(git write-tree)
+
+          # Recreate the same commit if this workflow run is retried.
+          release_sha=$(GIT_AUTHOR_DATE="$RELEASE_CREATED_AT" GIT_COMMITTER_DATE="$RELEASE_CREATED_AT" \
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit-tree "$release_tree" -p "$GITHUB_SHA" --no-gpg-sign -m "Release $VERSION")
+
+          git show "$release_sha:$manifest_path" |
+            jq -e --arg version "$VERSION" '.version == $version' > /dev/null
+          printf 'sha=%s\n' "$release_sha" >> "$GITHUB_OUTPUT"
 
       - name: Publish a stable GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
           VERSION: ${{ steps.version.outputs.tag }}
+          RELEASE_SHA: ${{ steps.release_commit.outputs.sha }}
         run: |
           if [[ -z "$GH_TOKEN" ]]; then
             echo '::error::Set RELEASE_TOKEN to a repository-scoped token with Contents and Workflows write access.'
@@ -77,12 +109,12 @@ jobs:
             --jq ".[] | select(.ref == \"$tag_ref\") | .ref")
 
           if [[ -z "$existing_tag" ]]; then
-            gh api --method POST "$repository/git/refs" --silent \
-              -f "ref=$tag_ref" -f "sha=$GITHUB_SHA"
+            gh auth setup-git --hostname github.com
+            git push origin "$RELEASE_SHA:$tag_ref"
           else
             tagged_sha=$(gh api "$repository/commits/tags/$VERSION" --jq '.sha')
-            if [[ "$tagged_sha" != "$GITHUB_SHA" ]]; then
-              echo "::error::Tag $VERSION points to $tagged_sha. Expected $GITHUB_SHA."
+            if [[ "$tagged_sha" != "$RELEASE_SHA" ]]; then
+              echo "::error::Tag $VERSION points to $tagged_sha. Expected $RELEASE_SHA."
               exit 1
             fi
 
@@ -99,6 +131,6 @@ jobs:
 
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           gh api --method POST "$repository/releases" \
-            -f "tag_name=$VERSION" -f "target_commitish=$GITHUB_SHA" -f "name=$VERSION" \
+            -f "tag_name=$VERSION" -f "target_commitish=$RELEASE_SHA" -f "name=$VERSION" \
             -f "body=Built from $GITHUB_SHA. [CI run]($run_url)." \
             -f 'make_latest=legacy' --jq '.html_url'
