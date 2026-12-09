@@ -10,7 +10,7 @@ TIS SmartBus is a community Home Assistant integration for reading digital conta
 
 - Digital input states from TIS-4DL-IN and Luna-TFT43 modules.
 - On/off status for relay outputs and percentage levels for other outputs that report channel status.
-- Native switches and a **TIS SmartBus: Set relay** action for individually approved relay channels. Each change is confirmed against the reported output level.
+- Native switches and actions for controlling approved relay channels individually or in a batch. Changes are checked against the reported output levels.
 
 Requires Home Assistant **2026.12.0** or later.
 
@@ -32,7 +32,7 @@ The Marketplace installs releases. Install available updates under **Settings â†
 3. If you scanned, select the modules to add and submit. If a module is missing, enter its address or select **Run a deep scan** and submit to scan again. A deep scan can take a few minutes per bus subnet.
 4. Verify the reported inputs and outputs on each module's device page.
 
-To add modules later, open **Reconfigure** from the gateway entry's menu and choose **Add modules** or **Add by address**. Use **Change gateway address** to update the IPv4 address. Changing the address clears relay approvals for that gateway.
+To add modules later, open **Reconfigure** from the gateway entry's menu and choose **Add modules** or **Add by address**. Use **Change gateway address** to update the IPv4 address. Home Assistant verifies that a module responds at the new address before saving it and clearing relay approvals.
 
 Use one TIS SmartBus entry per Home Assistant instance. The gateway and Home Assistant need a route for UDP port `6000` requests and replies. A Linux Home Assistant Container can use host networking. Close any TIS diagnostic tool using port `6000` on the same host before loading the integration.
 
@@ -46,7 +46,20 @@ The SmartBus gateway protocol uses unauthenticated UDP. The gateway address and 
 2. Verify the physical load, then select its channel under **Writable relay channels** and save. A renamed sensor appears with its module address and channel number, for example **Kitchen lights Â· 1.3, channel 8**.
 3. Open the module's device page. Use the switch under **Controls**. The read-only On/Off entity appears under **Sensors**.
 
-The switch and status sensor both use the state reported by the gateway. Automations can target the switch or run **TIS SmartBus: Set relay** (`tis_smartbus.set_relay`) against the sensor. Both commands send the requested on or off level and verify the result. If confirmation is missing, check the current state before issuing another command. Polling resumes state updates as soon as a valid reply is received.
+The switch and status sensor both use the state reported by the gateway. For one relay, use the standard switch actions. Existing automations can also call **TIS SmartBus: Set relay** (`tis_smartbus.set_relay`) with the relay's sensor as the target and `state` set to `on` or `off`. A Home Assistant user calling the sensor action needs control permission on both entities.
+
+Use **TIS SmartBus: Set relays** (`tis_smartbus.set_relays`) to change multiple switches in one action. Put the switch entity IDs in `turn_on`, `turn_off`, or both. A switch can appear in only one list. Each switch must be enabled for relay control, and the caller needs control permission on each switch.
+
+```yaml
+action: tis_smartbus.set_relays
+data:
+  turn_on:
+    - switch.tis_relay_1
+  turn_off:
+    - switch.tis_relay_2
+```
+
+The integration checks the resulting state after sending commands. A batch can stop after some relays have already changed. If a command reports a failure or lacks confirmation, check the current states before retrying. Polling resumes state updates as soon as a valid reply is received.
 
 To withdraw write access, deselect the channel in **Writable relay channels**. Home Assistant removes its switch and continues to report the channel's On/Off state via the sensor.
 
