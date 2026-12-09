@@ -22,7 +22,7 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.storage import Store
-from tis_smartbus import Category, DiscoveredDevice, lookup
+from tis_smartbus import Category, DiscoveredDevice, OpCode, lookup
 
 from custom_components.tis_smartbus import async_migrate_entry, async_remove_config_entry_device, async_setup
 from custom_components.tis_smartbus.binary_sensor import TISInput
@@ -35,6 +35,7 @@ from custom_components.tis_smartbus.const import (
     CONF_WRITABLE_RELAYS,
     DOMAIN,
     SERVICE_SET_RELAY,
+    SERVICE_SET_RELAYS,
     STALE_AFTER,
 )
 from custom_components.tis_smartbus.coordinator import TISCoordinator
@@ -317,6 +318,93 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             self.assertEqual(self.coordinator.data.outputs[RELAY].values, (level,))
         self.assertEqual(listener.call_count, 2)
         self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
+
+    async def test_batch_relay_action_reads_each_module_once_per_phase(self) -> None:
+        await self.async_register_entry()
+        self.entry.runtime_data = self.coordinator
+        self.entry._async_set_state(self.hass, ConfigEntryState.LOADED, None)
+        await async_setup(self.hass, {})
+        registry = entity_registry.async_get(self.hass)
+        client = TISGatewayClient(HOST)
+        self.coordinator._gateway = client
+        for targets in (
+            {((1, 45), 8): True, ((1, 45), 9): False, ((1, 45), 10): True, ((1, 46), 3): False, ((1, 46), 4): True},
+            {((45, 8), 1): True, ((45, 9), 1): False, ((45, 10), 1): True, ((46, 3), 1): False, ((46, 4), 1): True},
+        ):
+            with self.subTest(targets=targets):
+                addresses = list(dict.fromkeys(address for address, _ in targets))
+                module_data = [
+                    {"subnet": subnet, "device": device, "input_count": 0, "output_count": 12, "model": RELAY_MODEL}
+                    for subnet, device in addresses
+                ]
+                self.hass.config_entries.async_update_entry(
+                    self.entry,
+                    data={**self.entry.data, CONF_MODULES: module_data},
+                    options={CONF_WRITABLE_RELAYS: [f"{s}.{d}:{channel}" for ((s, d), channel) in targets]},
+                )
+                modules = {module.address: module for module in self.coordinator.modules}
+                data = {"turn_on": [], "turn_off": []}
+                levels = {address: [0] * 12 for address in addresses}
+                traffic = []
+                for (address, channel), on in targets.items():
+                    levels[address][channel - 1] = 0 if on else 100
+                    entity = registry.async_get_or_create(
+                        "switch", DOMAIN, modules[address].channel_unique_id(self.entry.entry_id, "relay", channel),
+                        config_entry=self.entry,
+                    )
+                    data["turn_on" if on else "turn_off"].append(entity.entity_id)
+
+                def read_outputs(read_addresses, _timeout):
+                    traffic.append("read")
+                    return {address: levels[address].copy() for address in read_addresses}
+
+                def send(_socket, opcode, address, _console, _source_ip, content):
+                    self.assertEqual(opcode, OpCode.SINGLE_CHANNEL)
+                    channel, level = content[:2]
+                    traffic.append((address, channel))
+                    levels[address][channel - 1] = level
+
+                with (
+                    patch.object(client, "connect"),
+                    patch.object(client, "_active_socket"),
+                    patch.object(client, "_send", side_effect=send) as writes,
+                    patch.object(client, "read_outputs", side_effect=read_outputs) as reads,
+                    patch.object(client, "device_type_at", return_value=self.gateway.device_type_at.return_value),
+                ):
+                    await self.hass.services.async_call(DOMAIN, SERVICE_SET_RELAYS, data, blocking=True)
+                    self.assertEqual(reads.await_count, 2)
+                    for read in reads.await_args_list:
+                        self.assertCountEqual(read.args[0], addresses)
+                        self.assertEqual(read.args[1], 5.0)
+                    self.assertEqual((traffic[0], traffic[-1]), ("read", "read"))
+                    self.assertCountEqual(traffic[1:-1], targets)
+                    for (address, channel), on in targets.items():
+                        self.assertEqual(self.coordinator.data.outputs[address].values[channel - 1], 100 if on else 0)
+
+                    reads.reset_mock()
+                    writes.reset_mock()
+                    await self.hass.services.async_call(DOMAIN, SERVICE_SET_RELAYS, data, blocking=True)
+                    reads.assert_awaited_once()
+                    writes.assert_not_awaited()
+
+    async def test_batch_requires_approved_relays_and_confirmed_states(self) -> None:
+        with self.assertRaises(ServiceValidationError):
+            await self.coordinator.async_set_relays({(RELAY, 2): True})
+        self.gateway.read_outputs.assert_not_awaited()
+        self.gateway.write_outputs_and_read_levels.assert_not_awaited()
+
+        self.gateway.read_outputs.return_value = {RELAY: None}
+        with self.assertRaises(HomeAssistantError) as error:
+            await self.coordinator.async_set_relays({(RELAY, 1): True})
+        self.assertEqual(error.exception.translation_key, "relay_status_missing")
+        self.gateway.write_outputs_and_read_levels.assert_not_awaited()
+
+        self.gateway.read_outputs.return_value = {RELAY: [0]}
+        self.gateway.write_outputs_and_read_levels.return_value = {RELAY: [0]}
+        with self.assertRaises(HomeAssistantError) as error:
+            await self.coordinator.async_set_relays({(RELAY, 1): True})
+        self.assertEqual(error.exception.translation_key, "relay_batch_unconfirmed")
+        self.assertEqual(self.coordinator.data.outputs[RELAY].values, (0,))
 
     async def test_relay_action_targets_the_same_sensor_after_permission_changes(self) -> None:
         await self.async_register_entry()

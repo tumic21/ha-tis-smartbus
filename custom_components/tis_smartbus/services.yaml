@@ -13,3 +13,20 @@ set_relay:
             - "on"
             - "off"
           translation_key: relay_state
+
+set_relays:
+  fields:
+    turn_on:
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - integration: tis_smartbus
+              domain: switch
+    turn_off:
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - integration: tis_smartbus
+              domain: switch

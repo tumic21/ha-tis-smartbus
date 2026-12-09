@@ -345,16 +345,93 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             _LOGGER.debug("Could not verify TIS relay models for options", exc_info=True)
 
     def _publish_output_levels(self, address: BusAddress, levels: list[int] | None) -> None:
+        self._publish_outputs({address: levels})
+
+    def _publish_outputs(self, replies: Mapping[BusAddress, list[int] | None]) -> None:
         previous = self.data or GatewayData({}, {})
         outputs = previous.outputs.copy()
-        if levels is None:
-            outputs.pop(address, None)
-        else:
-            self._output_retries.pop(address, None)
-            outputs[address] = Reading(tuple(levels), monotonic(), self._stale_after)
+        observed_at = monotonic()
+        for address, levels in replies.items():
+            if levels is None:
+                outputs.pop(address, None)
+            else:
+                self._output_retries.pop(address, None)
+                outputs[address] = Reading(tuple(levels), observed_at, self._stale_after)
         # A relay update must not postpone the next poll of the other modules.
         self.data = GatewayData(previous.inputs, outputs)
         self.async_update_listeners()
+
+    def _require_writable_relay(self, module: Module | None, address: BusAddress, channel: int) -> None:
+        if module is None or self._module_is_disabled(module) or not self.relay_is_approved(module, channel):
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="relay_not_enabled",
+                translation_placeholders={"address": f"{address[0]}.{address[1]}", "channel": str(channel)},
+            )
+
+    async def async_set_relays(self, changes: dict[tuple[BusAddress, int], bool]) -> None:
+        """Validate the batch and verify the final states once per module."""
+        if not changes:
+            return
+
+        requested = {}
+        try:
+            async with self.async_gateway() as gateway:
+                modules = {module.address: module for module in self.modules}
+                for (address, channel), on in changes.items():
+                    self._require_writable_relay(modules.get(address), address, channel)
+                    requested.setdefault(address, {})[channel] = 100 if on else 0
+
+                await gateway.connect()
+                before = await gateway.read_outputs(list(requested), self._read_timeout)
+                pending = {}
+                for address, channels in requested.items():
+                    levels = before.get(address)
+                    module = modules[address]
+                    for channel, level in channels.items():
+                        placeholders = {"address": module.address_text, "channel": str(channel)}
+                        self._require_writable_relay(module, address, channel)
+                        if levels is None or len(levels) < channel:
+                            self._publish_outputs(before)
+                            raise HomeAssistantError(
+                                translation_domain=DOMAIN, translation_key="relay_status_missing",
+                                translation_placeholders=placeholders,
+                            )
+                        if not self.is_relay_module(module):
+                            self._publish_outputs(before)
+                            raise HomeAssistantError(
+                                translation_domain=DOMAIN, translation_key="relay_module_changed",
+                                translation_placeholders=placeholders,
+                            )
+                        if levels[channel - 1] != level:
+                            pending.setdefault(address, {})[channel] = level
+
+                if not pending:
+                    self._publish_outputs(before)
+                    return
+
+                after = await gateway.write_outputs_and_read_levels(pending, self._read_timeout)
+                confirmations = {address: after.get(address) for address in pending}
+                self._publish_outputs(before | confirmations)
+                failed = []
+                for address, levels in confirmations.items():
+                    module = modules[address]
+                    matches_model = self.is_relay_module(module)
+                    for channel, level in requested[address].items():
+                        if not matches_model or levels is None or len(levels) < channel or levels[channel - 1] != level:
+                            failed.append(f"{module.address_text}:{channel}")
+                if failed:
+                    raise HomeAssistantError(
+                        translation_domain=DOMAIN, translation_key="relay_batch_unconfirmed",
+                        translation_placeholders={"relays": ", ".join(failed)},
+                    )
+        except (OSError, asyncio.CancelledError) as error:
+            if requested and not self._stopping:
+                self._publish_outputs(dict.fromkeys(requested))
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="relay_batch_communication_error",
+            ) from error
 
     async def async_set_relay(self, address: BusAddress, channel: int, on: bool) -> None:
         """Verify the approved target, write once, and publish the confirmed status."""
@@ -362,11 +439,8 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         level = 100 if on else 0
         async with self._poll_lock:
             module = next((module for module in self.modules if module.address == address), None)
-            if module is None or self._module_is_disabled(module) or not self.relay_is_approved(module, channel):
-                raise ServiceValidationError(
-                    translation_domain=DOMAIN, translation_key="relay_not_enabled",
-                    translation_placeholders=placeholders,
-                )
+            self._require_writable_relay(module, address, channel)
+            assert module is not None
             try:
                 await self._gateway.connect()
                 levels = (await self._gateway.read_outputs([address], self._read_timeout))[address]
@@ -389,11 +463,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     translation_domain=DOMAIN, translation_key="relay_module_changed",
                     translation_placeholders=placeholders,
                 )
-            if self._module_is_disabled(module) or not self.relay_is_approved(module, channel):
-                raise ServiceValidationError(
-                    translation_domain=DOMAIN, translation_key="relay_not_enabled",
-                    translation_placeholders=placeholders,
-                )
+            self._require_writable_relay(module, address, channel)
             if levels[channel - 1] == level:
                 self._publish_output_levels(address, levels)
                 return

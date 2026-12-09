@@ -25,6 +25,7 @@ MAX_OUTPUT_CHANNEL = 254  # Channel 255 addresses every output on the module.
 FAST_POLL_DURATION = 3.0
 FAST_REQUEST_INTERVAL = 0.075
 EXTENDED_REQUEST_INTERVAL = 0.3
+RELAY_WRITE_INTERVAL = 0.02
 
 READ_INPUT_STATUS = 0x012C
 INPUT_STATUS_REPLY = 0x012D
@@ -67,6 +68,15 @@ def decode_outputs(_device_type: int, payload: bytes) -> list[int] | None:
     if any(level > 100 for level in levels):
         return None
     return levels
+
+
+def _validate_output_change(address: BusAddress, channel: int, level: int) -> None:
+    if not isinstance(channel, int) or not 1 <= channel <= MAX_OUTPUT_CHANNEL:
+        raise ValueError(f"channel must be between 1 and {MAX_OUTPUT_CHANNEL}")
+    if not isinstance(level, int) or not 0 <= level <= 100:
+        raise ValueError("level must be an integer between 0 and 100")
+    if len(address) != 2 or not all(isinstance(part, int) and 1 <= part <= 254 for part in address):
+        raise ValueError("subnet and device must each be between 1 and 254")
 
 
 class TISGatewayClient:
@@ -350,12 +360,7 @@ class TISGatewayClient:
         from tis_smartbus import OpCode
         from tis_smartbus.commands import single_channel
 
-        if not isinstance(channel, int) or not 1 <= channel <= MAX_OUTPUT_CHANNEL:
-            raise ValueError(f"channel must be between 1 and {MAX_OUTPUT_CHANNEL}")
-        if not isinstance(level, int) or not 0 <= level <= 100:
-            raise ValueError("level must be an integer between 0 and 100")
-        if len(address) != 2 or not all(isinstance(part, int) and 1 <= part <= 254 for part in address):
-            raise ValueError("subnet and device must each be between 1 and 254")
+        _validate_output_change(address, channel, level)
 
         sock = self._active_socket()
         console = SMARTBUS_CONSOLE_ADDRESS if address == TISAPI_CONSOLE_ADDRESS else TISAPI_CONSOLE_ADDRESS
@@ -378,3 +383,28 @@ class TISGatewayClient:
             return await self._poll(
                 sock, address, console, READ_OUTPUT_STATUS, OUTPUT_STATUS_REPLY, decode_outputs, deadline,
             )
+
+    async def write_outputs_and_read_levels(
+        self, changes: dict[BusAddress, dict[int, int]], timeout: float = DEFAULT_TIMEOUT,
+    ) -> dict[BusAddress, list[int] | None]:
+        """Send each requested write once, then read status for the affected modules."""
+        from tis_smartbus import OpCode
+        from tis_smartbus.commands import single_channel
+
+        commands = []
+        for address, channels in changes.items():
+            console = SMARTBUS_CONSOLE_ADDRESS if address == TISAPI_CONSOLE_ADDRESS else TISAPI_CONSOLE_ADDRESS
+            for channel, level in channels.items():
+                _validate_output_change(address, channel, level)
+                commands.append((address, console, single_channel(channel, level)))
+        if not commands:
+            return {}
+
+        sock = self._active_socket()
+        async with self._send_lock:
+            for index, (address, console, content) in enumerate(commands):
+                if index:
+                    await asyncio.sleep(RELAY_WRITE_INTERVAL)
+                async with asyncio.timeout(timeout):
+                    await self._send(sock, OpCode.SINGLE_CHANNEL, address, console, self._local_ip, content)
+        return await self.read_outputs([address for address, channels in changes.items() if channels], timeout)

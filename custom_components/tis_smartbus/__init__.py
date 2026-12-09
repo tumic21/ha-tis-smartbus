@@ -20,10 +20,12 @@ PLATFORMS = ("binary_sensor", "sensor", "switch")
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the relay action for TIS output sensors."""
+    """Register the single-relay and batch actions."""
     import probatio
     from homeassistant.const import STATE_OFF, STATE_ON
     from homeassistant.helpers import service
+
+    from .relay_service import async_register_batch_action
 
     service.async_register_platform_entity_service(
         hass,
@@ -34,6 +36,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         schema={probatio.Required("state"): probatio.In((STATE_ON, STATE_OFF))},
         func="async_set_relay",
     )
+    async_register_batch_action(hass)
     return True
 
 

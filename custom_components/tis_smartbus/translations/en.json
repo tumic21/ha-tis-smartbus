@@ -109,6 +109,20 @@
           "description": "The requested relay state."
         }
       }
+    },
+    "set_relays": {
+      "name": "Set relays",
+      "description": "Turn multiple TIS relay switches on or off and confirm the resulting state of each module.",
+      "fields": {
+        "turn_on": {
+          "name": "Turn on",
+          "description": "Approved TIS relay switches to turn on."
+        },
+        "turn_off": {
+          "name": "Turn off",
+          "description": "Approved TIS relay switches to turn off."
+        }
+      }
     }
   },
   "selector": {
@@ -132,7 +146,7 @@
         "data_description": {
           "read_timeout": "How long to wait for module status during a poll, setup, or relay check.",
           "stale_after": "How long to show the last known state during missed polls before marking a channel unavailable.",
-          "writable_relays": "Select the relays to show as switches under Controls on the module's device page. You can also use the Set relay action."
+          "writable_relays": "Select the relays to show as switches under Controls on the module's device page. Use Set relays to change several switches together."
         }
       }
     },
@@ -159,6 +173,24 @@
     },
     "relay_mismatch": {
       "message": "Relay {address} channel {channel} reported {reported}% after being set to {requested}%."
+    },
+    "relay_batch_empty": {
+      "message": "Select at least one TIS relay switch to turn on or off."
+    },
+    "relay_batch_conflict": {
+      "message": "The same switch cannot be turned on and off in one action. Conflicting switches: {entities}."
+    },
+    "relay_batch_invalid_target": {
+      "message": "Switch {entity} is not an enabled TIS relay on this gateway."
+    },
+    "relay_batch_gateway_unloaded": {
+      "message": "The TIS gateway must be loaded before setting relays."
+    },
+    "relay_batch_communication_error": {
+      "message": "Communication with the TIS gateway failed during the relay batch. Some relays may already have changed."
+    },
+    "relay_batch_unconfirmed": {
+      "message": "The gateway did not confirm the requested state for these relays: {relays}."
     }
   }
 }
