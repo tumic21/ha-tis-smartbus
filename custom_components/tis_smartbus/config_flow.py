@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from ipaddress import IPv4Address
 from itertools import batched
 from math import isfinite
 from typing import Any
@@ -46,7 +45,7 @@ from .const import (
     STALE_AFTER,
 )
 from .coordinator import Module, TISConfigEntry, format_module_name
-from .gateway import INPUT_COUNTS, BusAddress, TISGatewayClient, parse_bus_address
+from .gateway import INPUT_COUNTS, BusAddress, TISGatewayClient, parse_bus_address, parse_gateway_host
 
 _DISCOVERY_PASSES = 3
 _DISCOVERY_TIMEOUT = 2.0
@@ -95,7 +94,7 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
         placeholders = {"port": str(DEFAULT_PORT)}
         if user_input is not None:
             try:
-                host = str(IPv4Address(user_input[CONF_HOST].strip()))
+                host = parse_gateway_host(user_input[CONF_HOST])
             except ValueError:
                 errors[CONF_HOST] = "invalid_host"
             try:
@@ -145,7 +144,7 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
         errors = {}
         if user_input is not None:
             try:
-                host = str(IPv4Address(user_input[CONF_HOST].strip()))
+                host = parse_gateway_host(user_input[CONF_HOST])
             except ValueError:
                 errors[CONF_HOST] = "invalid_host"
             else:

@@ -36,6 +36,10 @@ To add modules later, open **Reconfigure** from the gateway entry's menu and cho
 
 Use one TIS SmartBus entry per Home Assistant instance. The gateway and Home Assistant need a route for UDP port `6000` requests and replies. A Linux Home Assistant Container can use host networking. Close any TIS diagnostic tool using port `6000` on the same host before loading the integration.
 
+### Network security
+
+The SmartBus gateway protocol uses unauthenticated UDP. The gateway address and telegram checksum filter traffic, but another device that can impersonate the gateway can falsify reported input and relay states, including write confirmations. Place the gateway on a trusted network segment. Restrict UDP/6000 to the Home Assistant host and the gateway, including the gateway's broadcast replies where needed. Keep guest and untrusted devices off that segment and leave UDP/6000 closed to the internet. For automations with safety or security consequences, use an independently authenticated source to verify the physical state.
+
 ## Relay control and recovery
 
 1. In **Settings → Devices & services**, open **TIS SmartBus** and select **Configure** (the cogwheel) on the gateway entry.

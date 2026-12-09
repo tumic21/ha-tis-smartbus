@@ -50,7 +50,7 @@
       }
     },
     "error": {
-      "invalid_host": "Enter an IPv4 address.",
+    "invalid_host": "Enter a unicast IPv4 address for the TIS gateway.",
       "invalid_addresses": "Enter bus addresses in subnet.device format, with each number from 1 to 254.",
       "no_modules": "Select at least one module or enter a module address.",
       "cannot_connect": "Could not open the connection to the gateway on UDP port {port}.",

@@ -117,6 +117,15 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         with patch.object(self.hass.config_entries, "async_setup", return_value=True):
             await self.hass.config_entries.async_add(self.entry)
 
+    async def test_setup_rejects_non_unicast_gateway_addresses(self) -> None:
+        flow = self.config_flow()
+        for host in ("0.0.0.0", "224.0.0.1", "255.255.255.255"):
+            with self.subTest(host=host):
+                result = await flow.async_step_user({CONF_HOST: host})
+                self.assertEqual(result["errors"], {CONF_HOST: "invalid_host"})
+                with self.assertRaises(ValueError):
+                    TISGatewayClient(host)
+
     async def test_disabled_modules_are_skipped_until_enabled(self) -> None:
         await self.async_register_entry()
         registry = device_registry.async_get(self.hass)

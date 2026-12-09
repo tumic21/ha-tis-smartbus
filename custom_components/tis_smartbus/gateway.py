@@ -41,6 +41,14 @@ class _ReadDeferred(Exception):
     """An interactive relay command took precedence over this poll."""
 
 
+def parse_gateway_host(value: str) -> str:
+    """Normalize a gateway's unicast IPv4 address."""
+    address = IPv4Address(value.strip())
+    if address.is_unspecified or address.is_multicast or address.is_reserved:
+        raise ValueError("expected a unicast gateway IPv4 address")
+    return str(address)
+
+
 def parse_bus_address(value: str) -> BusAddress:
     try:
         subnet, device = map(int, value.split("."))
@@ -91,7 +99,7 @@ class TISGatewayClient:
     def __init__(self, host: str, *, port: int | None = None, bind_port: int | None = None) -> None:
         from tis_smartbus import DEFAULT_PORT
 
-        self._host = str(IPv4Address(host))
+        self._host = parse_gateway_host(host)
         self._target = (self._host, DEFAULT_PORT if port is None else port)
         self._bind_port = DEFAULT_PORT if bind_port is None else bind_port
         self._local_ip = "0.0.0.0"
@@ -170,6 +178,8 @@ class TISGatewayClient:
         try:
             while True:
                 packet, sender = await loop.sock_recvfrom(sock, 4096)
+                # SmartBus has no peer authentication. The source address and CRC
+                # filter unrelated traffic, so the listener needs a trusted network.
                 if sender[0] != self._host:
                     continue
                 reply = parse(packet)
