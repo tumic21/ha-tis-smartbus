@@ -56,6 +56,14 @@ class ChannelSubscription:
     state: Callable[[], object]
 
 
+@dataclass(slots=True)
+class _SwitchBatch:
+    context_id: str
+    on: bool
+    channels: Counter[int]
+    task: asyncio.Task[None]
+
+
 def format_module_name(
     address: str, name: str | None, model: str | None, *, include_details: bool = False,
 ) -> str:
@@ -181,6 +189,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         self._gateway = TISGatewayClient(self.host)
         self._poll_lock = asyncio.Lock()
         self._relay_waiters: Counter[BusAddress] = Counter()
+        self._switch_batches: dict[BusAddress, _SwitchBatch] = {}
         self._input_retries: dict[BusAddress, PollRetry] = {}
         self._output_retries: dict[BusAddress, PollRetry] = {}
         self._expiry: asyncio.TimerHandle | None = None
@@ -509,6 +518,43 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             raise HomeAssistantError(
                 translation_domain=DOMAIN, translation_key="relay_batch_communication_error",
             ) from error
+
+    async def async_set_switch_relay(
+        self, address: BusAddress, channel: int, on: bool, context_id: str | None,
+    ) -> None:
+        """Collect native switch calls for the same module and Home Assistant action."""
+        if context_id is None:
+            await self.async_set_relay(address, channel, on)
+            return
+
+        batch = self._switch_batches.get(address)
+        if batch is None or batch.context_id != context_id or batch.on != on:
+            channels = Counter({channel: 1})
+            task = self.hass.async_create_task(
+                self._async_flush_switch_batch(address, on, channels),
+                f"TIS relay switches at {address[0]}.{address[1]}",
+                eager_start=False,
+            )
+            batch = self._switch_batches[address] = _SwitchBatch(context_id, on, channels, task)
+        else:
+            batch.channels[channel] += 1
+
+        try:
+            await asyncio.shield(batch.task)
+        except asyncio.CancelledError:
+            batch.channels[channel] -= 1
+            if not batch.channels[channel]:
+                del batch.channels[channel]
+            raise
+
+    async def _async_flush_switch_batch(self, address: BusAddress, on: bool, channels: Counter[int]) -> None:
+        current = self._switch_batches.get(address)
+        if current is not None and current.channels is channels:
+            del self._switch_batches[address]
+        if len(channels) == 1:
+            await self.async_set_relay(address, next(iter(channels)), on)
+        elif channels:
+            await self.async_set_relays({(address, channel): on for channel in channels})
 
     async def async_set_relay(self, address: BusAddress, channel: int, on: bool) -> None:
         """Verify the approved target, write once, and publish the confirmed status."""

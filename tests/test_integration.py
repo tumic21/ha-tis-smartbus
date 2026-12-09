@@ -16,6 +16,7 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
 )
 from homeassistant.components.sensor import SensorDeviceClass
+from homeassistant.components.switch import DATA_COMPONENT as SWITCH_COMPONENT, async_setup as async_setup_ha_switch
 from homeassistant.const import CONF_HOST, PERCENTAGE
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -436,6 +437,51 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             self.assertEqual(changed_notice.call_count, 2)
             unchanged_notice.assert_called_once()
             input_notice.assert_called_once()
+
+    async def test_native_switch_actions_batch_selected_relays_on_one_module(self) -> None:
+        await self.async_register_entry()
+        address = (1, 45)
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={
+                **self.entry.data,
+                CONF_MODULES: [
+                    {"subnet": 1, "device": 45, "input_count": 0, "output_count": 12, "model": RELAY_MODEL},
+                ],
+            },
+            options={CONF_WRITABLE_RELAYS: [f"1.45:{channel}" for channel in range(1, 13)]},
+        )
+        self.gateway.read_inputs.return_value = {}
+        self.gateway.read_outputs.return_value = {address: [100] * 12}
+        await self.coordinator.async_config_entry_first_refresh()
+        self.entry.runtime_data = self.coordinator
+
+        await async_setup_ha_switch(self.hass, {})
+        add_switches = Mock()
+        await async_setup_switches(self.hass, self.entry, add_switches)
+        switches = add_switches.call_args.args[0]
+        component = self.hass.data[SWITCH_COMPONENT]
+        for channel, switch in enumerate(switches, 1):
+            switch.hass = self.hass
+            switch.entity_id = f"switch.relay_45_{channel}"
+            component._entities[switch.entity_id] = switch
+
+        target = {"entity_id": [switch.entity_id for switch in switches[:11]]}
+        for action, level in (("turn_off", 0), ("turn_on", 100)):
+            with self.subTest(action=action):
+                self.gateway.reset_mock()
+                final_levels = [level] * 11 + [100]
+                self.gateway.write_outputs_and_read_levels.return_value = {address: final_levels}
+                await self.hass.services.async_call("switch", action, target=target, blocking=True)
+
+                self.gateway.read_outputs.assert_awaited_once_with([address], 5.0)
+                self.gateway.write_outputs_and_read_levels.assert_awaited_once_with(
+                    {address: dict.fromkeys(range(1, 12), level)}, 5.0,
+                )
+                self.gateway.write_output_and_read_levels.assert_not_awaited()
+                self.assertEqual(self.coordinator.data.outputs[address].values, tuple(final_levels))
+                self.assertTrue(switches[-1].is_on)
+                self.gateway.read_outputs.return_value = {address: final_levels}
 
     async def test_batch_relay_action_reads_each_module_once_per_phase(self) -> None:
         await self.async_register_entry()

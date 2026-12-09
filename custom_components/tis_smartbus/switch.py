@@ -12,6 +12,10 @@ from .coordinator import RELAY_MODELS, Module, TISConfigEntry, TISCoordinator
 from .entity import TISChannelEntity
 
 
+# The coordinator serializes writes after grouping targets from each HA action.
+PARALLEL_UPDATES = 0
+
+
 async def async_setup_entry(
     hass: HomeAssistant, entry: TISConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
@@ -71,7 +75,11 @@ class TISRelaySwitch(TISChannelEntity[int], SwitchEntity):
         return self.is_on
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.coordinator.async_set_relay(self._address, self._channel, True)
+        await self.coordinator.async_set_switch_relay(
+            self._address, self._channel, True, self._context.id if self._context is not None else None,
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.coordinator.async_set_relay(self._address, self._channel, False)
+        await self.coordinator.async_set_switch_relay(
+            self._address, self._channel, False, self._context.id if self._context is not None else None,
+        )
