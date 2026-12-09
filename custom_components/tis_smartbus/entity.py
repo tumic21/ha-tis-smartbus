@@ -9,7 +9,7 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import MANUFACTURER
-from .coordinator import GatewayData, Module, Reading, TISCoordinator, format_module_name
+from .coordinator import ChannelSubscription, GatewayData, Module, Reading, TISCoordinator, format_module_name
 from .gateway import BusAddress
 
 
@@ -26,7 +26,12 @@ class TISChannelEntity[T: (str, int)](CoordinatorEntity[TISCoordinator]):
         direction: str,
         readings: Callable[[GatewayData], dict[BusAddress, Reading[T]]],
     ) -> None:
-        super().__init__(coordinator)
+        super().__init__(
+            coordinator,
+            context=ChannelSubscription(
+                (module.address, "input" if direction == "input" else "output"), self._notification_state,
+            ),
+        )
         self._address = module.address
         self._channel_index = channel - 1
         self._readings = readings
@@ -39,6 +44,12 @@ class TISChannelEntity[T: (str, int)](CoordinatorEntity[TISCoordinator]):
             model=module.model,
             via_device_id=coordinator.gateway_device_id,
         )
+
+    def _notification_state(self) -> object:
+        return self.available, self._notification_value(), self.extra_state_attributes
+
+    def _notification_value(self) -> object:
+        return self.channel_value
 
     @property
     def channel_value(self) -> T | None:

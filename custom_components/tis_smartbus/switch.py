@@ -67,6 +67,9 @@ class TISRelaySwitch(TISChannelEntity[int], SwitchEntity):
         level = self.channel_value
         return level > 0 if level is not None else None
 
+    def _notification_value(self) -> bool | None:
+        return self.is_on
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self.coordinator.async_set_relay(self._address, self._channel, True)
 

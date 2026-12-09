@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import AsyncIterator, Collection, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib.resources import files
 import json
 import logging
 from time import monotonic
+from typing import Literal
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST
@@ -46,6 +47,13 @@ RELAY_MODELS = frozenset(
 )
 
 type TISConfigEntry = ConfigEntry[TISCoordinator]
+type ChannelGroup = tuple[BusAddress, Literal["input", "output"]]
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelSubscription:
+    group: ChannelGroup
+    state: Callable[[], object]
 
 
 def format_module_name(
@@ -176,6 +184,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         self._input_retries: dict[BusAddress, PollRetry] = {}
         self._output_retries: dict[BusAddress, PollRetry] = {}
         self._expiry: asyncio.TimerHandle | None = None
+        self._notifying_group: ChannelGroup | None = None
         self._stopping = False
 
     @property
@@ -275,9 +284,28 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     await gateway.connect()
                     # A slow module must not extend the freshness of earlier replies.
                     started_at = monotonic()
+
+                    def publish_input(address: BusAddress, values: list[str]) -> None:
+                        previous = self.data or GatewayData({}, {})
+                        reading = Reading(tuple(values), started_at, self._stale_after)
+                        self.data = GatewayData(previous.inputs | {address: reading}, previous.outputs)
+                        if self.last_update_success:
+                            self.async_update_listeners(group=(address, "input"))
+
+                    def publish_output(address: BusAddress, values: list[int]) -> None:
+                        previous = self.data or GatewayData({}, {})
+                        reading = Reading(tuple(values), started_at, self._stale_after)
+                        self.data = GatewayData(previous.inputs, previous.outputs | {address: reading})
+                        if self.last_update_success:
+                            self.async_update_listeners(group=(address, "output"))
+
                     input_replies, output_replies = await asyncio.gather(
-                        gateway.read_inputs(due_inputs, self._read_timeout, should_defer=self._defer_input_poll),
-                        gateway.read_outputs(due_outputs, self._read_timeout, should_defer=self._defer_output_poll),
+                        gateway.read_inputs(
+                            due_inputs, self._read_timeout, should_defer=self._defer_input_poll, on_reply=publish_input,
+                        ),
+                        gateway.read_outputs(
+                            due_outputs, self._read_timeout, should_defer=self._defer_output_poll, on_reply=publish_output,
+                        ),
                     )
                     deferred = len(input_replies) < len(due_inputs) or len(output_replies) < len(due_outputs)
                     finished_at = monotonic()
@@ -309,7 +337,27 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             raise UpdateFailed(f"Could not read {self.host} over UDP/{DEFAULT_PORT}: {error}") from error
 
     @callback
-    def async_update_listeners(self) -> None:
+    def async_add_listener(self, update_callback: Callable[[], None], context: object = None) -> Callable[[], None]:
+        """Subscribe entities to changes in their published state."""
+        if not isinstance(context, ChannelSubscription):
+            return super().async_add_listener(update_callback, context)
+
+        previous_state = context.state()
+
+        @callback
+        def notify_if_changed() -> None:
+            nonlocal previous_state
+            if self._notifying_group is not None and self._notifying_group != context.group:
+                return
+            state = context.state()
+            if state != previous_state:
+                update_callback()
+                previous_state = state
+
+        return super().async_add_listener(notify_if_changed, context)
+
+    @callback
+    def async_update_listeners(self, *, group: ChannelGroup | None = None) -> None:
         """Publish freshness changes between polling updates."""
         if self._expiry is not None:
             self._expiry.cancel()
@@ -330,7 +378,12 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             )
             if next_expiry is not None:
                 self._expiry = self.hass.loop.call_later(next_expiry - now, self.async_update_listeners)
-        super().async_update_listeners()
+        previous_group = self._notifying_group
+        self._notifying_group = group
+        try:
+            super().async_update_listeners()
+        finally:
+            self._notifying_group = previous_group
 
     def relay_is_approved(self, module: Module, channel: int) -> bool:
         return (

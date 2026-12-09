@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 BusAddress = tuple[int, int]
 Value = TypeVar("Value", int, str)
 ShouldDefer = Callable[[BusAddress, bool], bool]
+type ReplyCallback[T] = Callable[[BusAddress, list[T]], None]
 
 TISAPI_CONSOLE_ADDRESS = (1, 254)
 SMARTBUS_CONSOLE_ADDRESS = (200, 200)
@@ -249,23 +250,28 @@ class TISGatewayClient:
     async def read_inputs(
         self, addresses: list[BusAddress], timeout: float = DEFAULT_TIMEOUT, *,
         should_defer: ShouldDefer | None = None,
+        on_reply: ReplyCallback[str] | None = None,
     ) -> dict[BusAddress, list[str] | None]:
         return await self.read_status(
-            addresses, READ_INPUT_STATUS, INPUT_STATUS_REPLY, decode_inputs, timeout, should_defer=should_defer,
+            addresses, READ_INPUT_STATUS, INPUT_STATUS_REPLY, decode_inputs, timeout,
+            should_defer=should_defer, on_reply=on_reply,
         )
 
     async def read_outputs(
         self, addresses: list[BusAddress], timeout: float = DEFAULT_TIMEOUT, *,
         should_defer: ShouldDefer | None = None,
+        on_reply: ReplyCallback[int] | None = None,
     ) -> dict[BusAddress, list[int] | None]:
         return await self.read_status(
-            addresses, READ_OUTPUT_STATUS, OUTPUT_STATUS_REPLY, decode_outputs, timeout, should_defer=should_defer,
+            addresses, READ_OUTPUT_STATUS, OUTPUT_STATUS_REPLY, decode_outputs, timeout,
+            should_defer=should_defer, on_reply=on_reply,
         )
 
     async def read_status(
         self, addresses: list[BusAddress], request_opcode: int, reply_opcode: int,
         decode: Callable[[int, bytes], list[Value] | None], timeout: float, *,
         should_defer: ShouldDefer | None = None,
+        on_reply: ReplyCallback[Value] | None = None,
     ) -> dict[BusAddress, list[Value] | None]:
         """Read a batch under a shared deadline, retaining replies from healthy modules."""
         sock = self._active_socket()
@@ -294,7 +300,7 @@ class TISGatewayClient:
                 try:
                     levels = await self._poll(
                         sock, address, address_console, request_opcode, reply_opcode, decode, deadline,
-                        should_defer=should_defer,
+                        should_defer=should_defer, on_reply=on_reply,
                     )
                 except _ReadDeferred:
                     return None
@@ -329,6 +335,7 @@ class TISGatewayClient:
         self, sock: socket.socket, address: BusAddress, console: BusAddress, request_opcode: int,
         reply_opcode: int, decode: Callable[[int, bytes], list[Value] | None], deadline: float, *,
         should_defer: ShouldDefer | None = None,
+        on_reply: ReplyCallback[Value] | None = None,
     ) -> list[Value] | None:
         loop = asyncio.get_running_loop()
         fast_until = loop.time() + FAST_POLL_DURATION
@@ -342,11 +349,14 @@ class TISGatewayClient:
                 return
             try:
                 reading = decode(reply.device_type, reply.content)
+                if reading is None:
+                    return
+                self._device_types[address] = reply.device_type
+                if on_reply is not None:
+                    on_reply(address, reading)
             except Exception as error:
                 result.set_exception(error)
-                return
-            if reading is not None:
-                self._device_types[address] = reply.device_type
+            else:
                 result.set_result(reading)
 
         self._waiters.add(result)

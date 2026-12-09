@@ -44,6 +44,9 @@ class TISOutputLevel(TISChannelEntity[int], SensorEntity):
             return level
         return STATE_ON if level > 0 else STATE_OFF
 
+    def _notification_value(self) -> int | str | None:
+        return self.native_value
+
     @property
     def extra_state_attributes(self) -> dict[str, bool] | None:
         if self._is_relay:
