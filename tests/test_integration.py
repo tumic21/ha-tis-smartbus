@@ -21,7 +21,7 @@ from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.components.switch import DATA_COMPONENT as SWITCH_COMPONENT, async_setup as async_setup_ha_switch
 from homeassistant.const import CONF_HOST, PERCENTAGE
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.data_entry_flow import AbortFlow, FlowResultType
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError, Unauthorized
 from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.storage import Store
@@ -128,6 +128,78 @@ class SmartBusTests(IsolatedAsyncioTestCase):
                 self.assertEqual(result["errors"], {CONF_HOST: "invalid_host"})
                 with self.assertRaises(ValueError):
                     TISGatewayClient(host)
+
+    async def test_manual_setup_recovers_from_invalid_address_and_gateway_failures(self) -> None:
+        flow = self.config_flow()
+        form = await flow.async_step_user({CONF_HOST: HOST, CONF_MODULE_ADDRESSES: "1.0"})
+        self.assertEqual(form["errors"], {CONF_MODULE_ADDRESSES: "invalid_addresses"})
+
+        user_input = {CONF_HOST: HOST, CONF_MODULE_ADDRESSES: "1.3"}
+        with patch("custom_components.tis_smartbus.config_flow.TISGatewayClient", return_value=self.gateway):
+            self.gateway.__aenter__.side_effect = OSError("gateway unavailable")
+            form = await flow.async_step_user(user_input)
+            self.assertEqual(form["errors"], {"base": "cannot_connect"})
+
+            self.gateway.__aenter__.side_effect = None
+            self.gateway.read_outputs.return_value = {RELAY: None}
+            form = await flow.async_step_user(user_input)
+            self.assertEqual(form["errors"], {"base": "no_channel_status"})
+            self.assertEqual(form["description_placeholders"]["addresses"], "1.3")
+
+            self.gateway.read_outputs.return_value = {RELAY: [0]}
+            self.gateway.discover.return_value = [
+                DiscoveredDevice(*RELAY, self.gateway.device_type_at.return_value, "Relay module"),
+            ]
+            result = await flow.async_step_user(user_input)
+        self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(flow.unique_id, DOMAIN)
+        self.assertEqual(result["data"][CONF_HOST], HOST)
+        self.assertEqual(result["data"][CONF_MODULES], [
+            {"subnet": 1, "device": 3, "input_count": 0, "output_count": 1, "model": RELAY_MODEL,
+             "name": "Relay module"},
+        ])
+
+    async def test_setup_aborts_if_the_gateway_entry_exists(self) -> None:
+        await self.async_register_entry()
+        with (
+            patch("custom_components.tis_smartbus.config_flow.TISGatewayClient") as gateway,
+            self.assertRaises(AbortFlow) as error,
+        ):
+            await self.config_flow().async_step_user({CONF_HOST: NEW_HOST, CONF_MODULE_ADDRESSES: "1.3"})
+        self.assertEqual(error.exception.reason, "already_configured")
+        gateway.assert_not_called()
+
+    async def test_setup_recovers_after_discovery_fails(self) -> None:
+        flow = self.config_flow()
+        self.assertEqual((await flow.async_step_select_modules())["step_id"], "user")
+        self.assertEqual((await flow.async_step_scan_modules())["step_id"], "user")
+        with patch("custom_components.tis_smartbus.config_flow.TISGatewayClient", return_value=self.gateway):
+            self.gateway.discover.side_effect = OSError("scan failed")
+            result = await flow.async_step_user({CONF_HOST: HOST})
+            with self.assertRaises(OSError):
+                await result["progress_task"]
+            self.assertEqual((await flow.async_step_scan_modules())["step_id"], "select_modules")
+            self.assertEqual((await flow.async_step_select_modules())["errors"], {"base": "cannot_discover"})
+
+            form = await flow.async_step_select_modules({
+                "discovered_modules": ["1.99"], CONF_MODULE_ADDRESSES: "1.255",
+            })
+            self.assertEqual(form["errors"], {
+                "discovered_modules": "invalid_module_selection", CONF_MODULE_ADDRESSES: "invalid_addresses",
+            })
+            form = await flow.async_step_select_modules({})
+            self.assertEqual(form["errors"], {"base": "no_modules"})
+
+            self.gateway.discover.side_effect = None
+            self.gateway.discover.return_value = [
+                DiscoveredDevice(*RELAY, self.gateway.device_type_at.return_value, "Discovered relay"),
+            ]
+            result = await flow.async_step_select_modules({"rescan": True})
+            await self.finish_scan(flow, result)
+            result = await flow.async_step_select_modules({"discovered_modules": ["1.3"]})
+        self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(flow.unique_id, DOMAIN)
+        self.assertEqual(result["data"][CONF_MODULES][0]["name"], "Discovered relay")
 
     async def test_disabled_modules_are_skipped_until_enabled(self) -> None:
         await self.async_register_entry()
@@ -345,6 +417,111 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         with self.assertRaises(ServiceValidationError):
             await new_coordinator.async_set_relay(RELAY, 1, True)
         self.gateway.write_output_and_read_levels.assert_not_awaited()
+
+    async def test_gateway_change_with_no_modules_recovers_after_connection_error(self) -> None:
+        await self.async_register_entry()
+        self.hass.config_entries.async_update_entry(self.entry, data={CONF_HOST: HOST, CONF_MODULES: []})
+        flow = self.config_flow(SOURCE_RECONFIGURE)
+        form = await flow.async_step_gateway_address({CONF_HOST: "not-an-address"})
+        self.assertEqual(form["errors"], {CONF_HOST: "invalid_host"})
+        with (
+            patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry,
+            patch("custom_components.tis_smartbus.config_flow.TISGatewayClient", return_value=self.gateway),
+        ):
+            self.gateway.__aenter__.side_effect = OSError("no route to gateway")
+            form = await flow.async_step_gateway_address({CONF_HOST: NEW_HOST})
+            self.assertEqual(form["errors"], {"base": "cannot_verify_gateway"})
+            self.assertEqual(self.entry.data[CONF_HOST], HOST)
+            reload_entry.assert_not_called()
+
+            self.gateway.__aenter__.side_effect = None
+            self.gateway.discover.return_value = [DiscoveredDevice(*RELAY, lookup(0xFFFF), "")]
+            result = await flow.async_step_gateway_address({CONF_HOST: NEW_HOST})
+        self.assertEqual(result["reason"], "gateway_address_updated")
+        self.assertEqual(self.entry.data[CONF_HOST], NEW_HOST)
+        reload_entry.assert_called_once_with(self.entry.entry_id)
+
+    async def test_concurrent_gateway_change_preserves_the_other_flow(self) -> None:
+        await self.async_register_entry()
+        flow = self.config_flow(SOURCE_RECONFIGURE)
+        other_host = "192.0.2.3"
+
+        def change_host(*args):
+            self.hass.config_entries.async_update_entry(self.entry, data={**self.entry.data, CONF_HOST: other_host})
+            return {INPUT: ["closed"]}
+
+        self.gateway.read_inputs.side_effect = change_host
+        with (
+            patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry,
+            patch("custom_components.tis_smartbus.config_flow.TISGatewayClient", return_value=self.gateway),
+        ):
+            form = await flow.async_step_gateway_address({CONF_HOST: NEW_HOST})
+        self.assertEqual(form["errors"], {"base": "gateway_changed"})
+        self.assertEqual(self.entry.data[CONF_HOST], other_host)
+        reload_entry.assert_not_called()
+
+    async def test_reconfigure_adds_missing_channels_after_module_verification(self) -> None:
+        await self.async_register_entry()
+        flow = self.config_flow(SOURCE_RECONFIGURE)
+        menu = await flow.async_step_reconfigure()
+        self.assertEqual(set(menu["menu_options"]), {"select_modules", "add_by_address", "gateway_address"})
+        form = await flow.async_step_add_by_address({CONF_MODULE_ADDRESSES: "1.255"})
+        self.assertEqual(form["errors"], {CONF_MODULE_ADDRESSES: "invalid_addresses"})
+
+        user_input = {CONF_MODULE_ADDRESSES: "1.3"}
+        form = await flow.async_step_add_by_address(user_input)
+        self.assertEqual(form["errors"], {"base": "cannot_connect"})
+
+        self.entry.runtime_data = self.coordinator
+        self.entry._async_set_state(self.hass, ConfigEntryState.LOADED, None)
+        self.gateway.read_inputs.return_value = {RELAY: None}
+        self.gateway.read_outputs.return_value = {}
+        form = await flow.async_step_add_by_address(user_input)
+        self.assertEqual(form["errors"], {"base": "no_new_modules"})
+
+        self.gateway.discover.return_value = []
+        self.gateway.read_inputs.return_value = {RELAY: ["closed"]}
+        self.gateway.device_type_at.return_value = SimpleNamespace(model="wrong model")
+        form = await flow.async_step_add_by_address(user_input)
+        self.assertEqual(form["errors"], {"base": "module_changed"})
+        self.assertEqual(form["description_placeholders"]["address"], "1.3")
+
+        self.gateway.device_type_at.return_value = SimpleNamespace(model=RELAY_MODEL)
+        with patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry:
+            result = await flow.async_step_add_by_address(user_input)
+        self.assertEqual(result["reason"], "modules_added")
+        reload_entry.assert_called_once_with(self.entry.entry_id)
+        self.assertEqual(self.entry.data[CONF_MODULES][1]["input_count"], 1)
+        self.assertEqual(self.entry.data[CONF_MODULES][1]["output_count"], 1)
+        form = await flow.async_step_add_by_address(user_input)
+        self.assertEqual(form["errors"], {"base": "no_new_modules"})
+        result = await flow.async_step_select_modules()
+        await self.finish_scan(flow, result)
+        self.assertIn(
+            {"value": "1.3", "label": f"{RELAY_MODEL} (1.3) — Input and output, already added"},
+            flow._module_choices({module.address: module for module in self.coordinator.modules}),
+        )
+
+    async def test_adding_modules_aborts_if_gateway_changes_during_probes(self) -> None:
+        await self.async_register_entry()
+        self.entry.runtime_data = self.coordinator
+        self.entry._async_set_state(self.hass, ConfigEntryState.LOADED, None)
+        modules = self.entry.data[CONF_MODULES]
+
+        def change_host(addresses, _timeout):
+            self.hass.config_entries.async_update_entry(self.entry, data={**self.entry.data, CONF_HOST: NEW_HOST})
+            return dict.fromkeys(addresses, ["closed"])
+
+        self.gateway.read_inputs.side_effect = change_host
+        self.gateway.read_outputs.return_value = {}
+        self.gateway.discover.return_value = []
+        for addresses, error in (("1.8", "gateway_changed"), ("1.8 1.9", "cannot_connect")):
+            with self.subTest(addresses=addresses):
+                self.hass.config_entries.async_update_entry(self.entry, data={**self.entry.data, CONF_HOST: HOST})
+                flow = self.config_flow(SOURCE_RECONFIGURE)
+                form = await flow.async_step_add_by_address({CONF_MODULE_ADDRESSES: addresses})
+                self.assertEqual(form["errors"], {"base": error})
+                self.assertEqual(self.entry.data[CONF_MODULES], modules)
 
     async def test_relay_commands_preserve_poll_schedule(self) -> None:
         await self.coordinator.async_config_entry_first_refresh()
@@ -912,6 +1089,39 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         unknown_module = TISOutputLevel(self.coordinator, replace(module, model=unknown_model), 1)
         self.assertEqual(unknown_module.device_info.name, "TIS Module 1.3")
 
+    async def test_options_reject_unverified_relay_channels_and_recover(self) -> None:
+        await self.async_register_entry()
+        flow = TISConfigFlow.async_get_options_flow(self.entry)
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "options-flow"
+
+        form = await flow.async_step_init({CONF_WRITABLE_RELAYS: ["1.3:2"]})
+        self.assertEqual(form["errors"], {CONF_WRITABLE_RELAYS: "invalid_relay_channels"})
+        result = await flow.async_step_init({CONF_WRITABLE_RELAYS: [RELAY_KEY, RELAY_KEY]})
+        self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(result["data"][CONF_WRITABLE_RELAYS], [RELAY_KEY])
+
+    async def test_options_abort_if_gateway_changes_during_verification(self) -> None:
+        await self.async_register_entry()
+        self.entry.runtime_data = self.coordinator
+        self.entry._async_set_state(self.hass, ConfigEntryState.LOADED, None)
+        flow = TISConfigFlow.async_get_options_flow(self.entry)
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "options-flow"
+
+        def change_host():
+            self.hass.config_entries.async_update_entry(
+                self.entry, data={**self.entry.data, CONF_HOST: NEW_HOST},
+                options={**self.entry.options, CONF_WRITABLE_RELAYS: []},
+            )
+
+        with patch.object(self.coordinator, "async_verify_unpolled_relays", side_effect=change_host):
+            result = await flow.async_step_init()
+        self.assertEqual(result["reason"], "gateway_changed")
+        self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [])
+
     async def test_timing_options_are_available_without_writable_relays(self) -> None:
         entries = self.hass.config_entries
         with patch.object(entries, "async_setup", return_value=True):
@@ -1143,8 +1353,12 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             "custom_components.tis_smartbus.config_flow.TISGatewayClient", return_value=self.gateway,
         ))
         flow = self.config_flow()
-        self.gateway.discover.return_value = [
-            DiscoveredDevice(*RELAY, self.gateway.device_type_at.return_value, "Broadcast relay"),
+        relay_type = self.gateway.device_type_at.return_value
+        unnamed = DiscoveredDevice(*RELAY, relay_type, "")
+        self.gateway.discover.side_effect = [
+            [DiscoveredDevice(*RELAY, relay_type, "Broadcast relay"), DiscoveredDevice(1, 9, lookup(0xFFFF), "")],
+            [unnamed],
+            [unnamed],
         ]
         result = await flow.async_step_user({CONF_HOST: HOST})
         self.assertEqual(result["progress_action"], "discover_modules")
@@ -1155,10 +1369,13 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.gateway.read_outputs.assert_not_awaited()
 
         directed_address = (1, 7)
+        unknown_type_address = (1, 8)
+        self.gateway.discover.side_effect = None
         self.gateway.discover.return_value = []
         self.gateway.read_outputs.side_effect = lambda addresses, _timeout: {
-            address: [0] if address == directed_address else None for address in addresses
+            address: [0] if address in (directed_address, unknown_type_address) else None for address in addresses
         }
+        self.gateway.device_type_at.side_effect = lambda address: relay_type if address == directed_address else None
         result = await flow.async_step_select_modules({"deep_scan": True})
         self.assertEqual(result["progress_action"], "deep_scan_modules")
         await self.finish_scan(flow, result)
