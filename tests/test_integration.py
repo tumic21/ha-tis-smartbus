@@ -297,14 +297,38 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         flow = self.config_flow(SOURCE_RECONFIGURE)
         entry_id = self.entry.entry_id
         modules = self.entry.data[CONF_MODULES]
-        with patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry:
+        self.entry.runtime_data = self.coordinator
+        self.entry._async_set_state(self.hass, ConfigEntryState.LOADED, None)
+        candidate = create_autospec(TISGatewayClient, instance=True)
+        candidate.__aenter__.return_value = candidate
+        candidate.read_inputs.return_value = {INPUT: None}
+        candidate.read_outputs.return_value = {RELAY: None}
+        candidate.device_type_at.return_value = SimpleNamespace(model="wrong model")
+        with (
+            patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry,
+            patch("custom_components.tis_smartbus.config_flow.TISGatewayClient", return_value=candidate),
+        ):
             await flow.async_step_gateway_address({CONF_HOST: HOST})
             self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [RELAY_KEY])
             reload_entry.assert_not_called()
+            candidate.__aenter__.assert_not_awaited()
 
+            result = await flow.async_step_gateway_address({CONF_HOST: NEW_HOST})
+            self.assertEqual(result["errors"], {"base": "cannot_verify_gateway"})
+            self.assertEqual(self.entry.data[CONF_HOST], HOST)
+            self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [RELAY_KEY])
+            reload_entry.assert_not_called()
+
+            candidate.read_outputs.return_value = {RELAY: [0]}
+            result = await flow.async_step_gateway_address({CONF_HOST: NEW_HOST})
+            self.assertEqual(result["errors"], {"base": "cannot_verify_gateway"})
+            reload_entry.assert_not_called()
+
+            candidate.device_type_at.return_value = SimpleNamespace(model=RELAY_MODEL)
             result = await flow.async_step_gateway_address({CONF_HOST: NEW_HOST})
             self.assertEqual(result["reason"], "gateway_address_updated")
             reload_entry.assert_called_once_with(entry_id)
+            self.assertEqual(candidate.__aexit__.await_count, 3)
 
         self.assertEqual(self.entry.entry_id, entry_id)
         self.assertEqual(self.entry.data[CONF_HOST], NEW_HOST)

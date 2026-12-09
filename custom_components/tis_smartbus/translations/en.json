@@ -58,7 +58,8 @@
       "invalid_module_selection": "Select modules from the current discovery list.",
       "no_new_modules": "The selected modules are already configured. Choose another module or scan again.",
       "cannot_discover": "Could not scan the gateway on UDP port {port}. Check that the integration is running, then try again.",
-      "gateway_changed": "The gateway address changed during this step. Scan again before adding modules.",
+      "gateway_changed": "The gateway address changed during this step. Reopen the form and try again.",
+      "cannot_verify_gateway": "No configured module reported matching status at this address. Check the gateway and that at least one module is reachable.",
       "module_changed": "The module at {address} no longer reports its configured model."
     },
     "abort": {

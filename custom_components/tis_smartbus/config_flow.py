@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, replace
 from itertools import batched
 from math import isfinite
@@ -142,22 +142,32 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_gateway_address(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         entry = self._get_reconfigure_entry()
         errors = {}
+        previous_host = entry.data[CONF_HOST]
         if user_input is not None:
             try:
                 host = parse_gateway_host(user_input[CONF_HOST])
             except ValueError:
                 errors[CONF_HOST] = "invalid_host"
             else:
-                if host == entry.data[CONF_HOST]:
+                if host == previous_host:
                     return self.async_update_reload_and_abort(
                         entry, reload_even_if_entry_is_unchanged=False,
                     )
-                return self.async_update_reload_and_abort(
-                    entry,
-                    data_updates={CONF_HOST: host},
-                    options={**entry.options, CONF_WRITABLE_RELAYS: []},
-                    reason="gateway_address_updated",
-                )
+                try:
+                    reachable = await self._verify_gateway_address(host, entry)
+                except OSError:
+                    reachable = False
+                if entry.data[CONF_HOST] != previous_host:
+                    errors["base"] = "gateway_changed"
+                elif not reachable:
+                    errors["base"] = "cannot_verify_gateway"
+                else:
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        data_updates={CONF_HOST: host},
+                        options={**entry.options, CONF_WRITABLE_RELAYS: []},
+                        reason="gateway_address_updated",
+                    )
 
         return self.async_show_form(
             step_id="gateway_address",
@@ -167,6 +177,31 @@ class TISConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
             errors=errors,
         )
+
+    async def _verify_gateway_address(self, host: str, entry: TISConfigEntry) -> bool:
+        """Require valid status from an existing module before changing gateways."""
+        async with entry.setup_lock, AsyncExitStack() as stack:
+            if entry.state is ConfigEntryState.LOADED:
+                active = await stack.enter_async_context(entry.runtime_data.async_gateway())
+                # Unicast replies and broadcasts share the listening port.
+                await active.close()
+            gateway = await stack.enter_async_context(TISGatewayClient(host))
+            modules = _configured_modules(entry).values()
+            if not modules:
+                return bool(await gateway.discover())
+            read_timeout = entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT)
+            inputs, outputs = await asyncio.gather(
+                gateway.read_inputs([module.address for module in modules if module.input_count], read_timeout),
+                gateway.read_outputs([module.address for module in modules if module.output_count], read_timeout),
+            )
+            for module in modules:
+                if inputs.get(module.address) or outputs.get(module.address):
+                    if module.model is None:
+                        return True
+                    device_type = gateway.device_type_at(module.address)
+                    if device_type is not None and device_type.model == module.model:
+                        return True
+            return False
 
     async def async_step_add_by_address(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Add known modules without waiting for a discovery scan."""
