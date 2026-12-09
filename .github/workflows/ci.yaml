@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  hacs:
+    name: HACS validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: hacs/action@main
+        env:
+          REPOSITORY_REF: ${{ github.event.pull_request.head.sha || github.sha }}
+        with:
+          category: integration
+          comment: 'false'
+
+  hassfest:
+    name: Hassfest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: home-assistant/actions/hassfest@master
+
+  tests:
+    name: Integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: requirements-test.txt
+      - run: python -m pip install -r requirements-test.txt
+      - run: python -m unittest discover -s tests -v
+
+  release:
+    name: Publish release
+    needs: [hacs, hassfest, tests]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Derive version from the workflow run
+        id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --jq '.created_at // error("Missing workflow run creation time")')
+          utc_datetime=$(date -u -d "$created_at" '+%Y%m%d %H%M%S')
+          read -r utc_date utc_time <<< "$utc_datetime"
+          # Convert from decimal to remove leading zeros from the time component.
+          printf 'tag=%s.%d.%s\n' "$utc_date" "$((10#$utc_time))" "$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Publish a stable GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          VERSION: ${{ steps.version.outputs.tag }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo '::error::Set RELEASE_TOKEN to a repository-scoped token with Contents and Workflows write access.'
+            exit 1
+          fi
+
+          repository="repos/$GITHUB_REPOSITORY"
+          tag_ref="refs/tags/$VERSION"
+          existing_tag=$(gh api "$repository/git/matching-refs/tags/$VERSION" \
+            --jq ".[] | select(.ref == \"$tag_ref\") | .ref")
+
+          if [[ -z "$existing_tag" ]]; then
+            gh api --method POST "$repository/git/refs" --silent \
+              -f "ref=$tag_ref" -f "sha=$GITHUB_SHA"
+          else
+            tagged_sha=$(gh api "$repository/commits/tags/$VERSION" --jq '.sha')
+            if [[ "$tagged_sha" != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $VERSION points to $tagged_sha. Expected $GITHUB_SHA."
+              exit 1
+            fi
+
+            if release_url=$(gh api "$repository/releases/tags/$VERSION" \
+              --jq 'select(.draft == false and .prerelease == false) | .html_url'); then
+              if [[ -z "$release_url" ]]; then
+                echo "::error::A draft or pre-release already exists for $VERSION."
+                exit 1
+              fi
+              echo "Release already published at $release_url"
+              exit 0
+            fi
+          fi
+
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api --method POST "$repository/releases" \
+            -f "tag_name=$VERSION" -f "target_commitish=$GITHUB_SHA" -f "name=$VERSION" \
+            -f "body=Built from $GITHUB_SHA. [CI run]($run_url)." \
+            -f 'make_latest=legacy' --jq '.html_url'
