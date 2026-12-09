@@ -5,8 +5,9 @@ from dataclasses import replace
 from tempfile import TemporaryDirectory
 from types import MappingProxyType, SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import ANY, Mock, create_autospec, patch
+from unittest.mock import ANY, AsyncMock, Mock, create_autospec, patch
 
+from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.config_entries import (
     SOURCE_RECONFIGURE,
     SOURCE_USER,
@@ -18,9 +19,9 @@ from homeassistant.config_entries import (
 from homeassistant.components.sensor import SensorDeviceClass
 from homeassistant.components.switch import DATA_COMPONENT as SWITCH_COMPONENT, async_setup as async_setup_ha_switch
 from homeassistant.const import CONF_HOST, PERCENTAGE
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError, Unauthorized
 from homeassistant.helpers import device_registry, entity_registry
 from homeassistant.helpers.storage import Store
 from tis_smartbus import Category, DiscoveredDevice, OpCode, lookup
@@ -684,6 +685,42 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(relay.native_value, "on")
         self.assertEqual(relay.unique_id, relay_unique_id)
         self.assertEqual(relay.extra_state_attributes, {"writable": False})
+
+    async def test_relay_actions_require_permission_on_the_switch(self) -> None:
+        await self.async_register_entry()
+        await self.coordinator.async_config_entry_first_refresh()
+        relay = TISOutputLevel(self.coordinator, self.coordinator.modules[1], 1)
+        relay.hass = self.hass
+        relay.entity_id = "sensor.relay_1"
+        registry = entity_registry.async_get(self.hass)
+        switch = registry.async_get_or_create("switch", DOMAIN, relay.relay_unique_id, config_entry=self.entry)
+
+        with patch("homeassistant.helpers.service._get_platform_entities", return_value={relay.entity_id: relay}):
+            await async_setup(self.hass, {})
+        permitted = {relay.entity_id}
+        user = SimpleNamespace(is_admin=False, permissions=SimpleNamespace(
+            check_entity=lambda entity_id, permission: permission == POLICY_CONTROL and entity_id in permitted,
+        ))
+        context = Context(user_id="relay-user")
+        target = {"entity_id": relay.entity_id}
+        auth = SimpleNamespace(async_get_user=AsyncMock(return_value=user))
+        with patch.object(self.hass, "auth", auth, create=True):
+            with self.assertRaises(Unauthorized):
+                await self.hass.services.async_call(
+                    DOMAIN, SERVICE_SET_RELAY, {"state": "on"}, target=target, context=context, blocking=True,
+                )
+            with self.assertRaises(Unauthorized):
+                await self.hass.services.async_call(
+                    DOMAIN, SERVICE_SET_RELAYS, {"turn_on": [switch.entity_id]}, context=context, blocking=True,
+                )
+            self.gateway.write_output_and_read_levels.assert_not_awaited()
+
+            permitted.add(switch.entity_id)
+            self.gateway.write_output_and_read_levels.return_value = [100]
+            await self.hass.services.async_call(
+                DOMAIN, SERVICE_SET_RELAY, {"state": "on"}, target=target, context=context, blocking=True,
+            )
+        self.gateway.write_output_and_read_levels.assert_awaited_once()
 
     async def test_disabled_module_keeps_approved_switch_on_reload(self) -> None:
         await self.async_register_entry()

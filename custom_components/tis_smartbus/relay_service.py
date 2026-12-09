@@ -1,5 +1,8 @@
-"""Home Assistant action for batching changes to TIS relay switches."""
+"""Home Assistant actions for controlling TIS relay switches."""
 
+from __future__ import annotations
+
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, cast
 
 import probatio
@@ -15,6 +18,28 @@ from .const import DOMAIN, SERVICE_SET_RELAYS
 if TYPE_CHECKING:
     from .coordinator import TISConfigEntry
     from .gateway import BusAddress
+    from .sensor import TISOutputLevel
+
+
+async def _async_require_relay_control(call: ServiceCall, entity_ids: Iterable[str | None]) -> None:
+    if not (user_id := call.context.user_id):
+        return
+    if (user := await call.hass.auth.async_get_user(user_id)) is None:
+        raise UnknownUser(context=call.context)
+    if user.is_admin:
+        return
+    for entity_id in entity_ids:
+        if entity_id is None or not user.permissions.check_entity(entity_id, POLICY_CONTROL):
+            raise Unauthorized(context=call.context, entity_id=entity_id, permission=POLICY_CONTROL)
+
+
+async def async_set_relay_from_sensor(entity: TISOutputLevel, call: ServiceCall) -> None:
+    """Preserve the legacy sensor target and enforce the relay switch's permissions."""
+    registry = entity_registry.async_get(call.hass)
+    switch_id = registry.async_get_entity_id("switch", DOMAIN, entity.relay_unique_id)
+    switch = registry.async_get(switch_id) if switch_id is not None else None
+    await _async_require_relay_control(call, (switch_id if switch is not None and not switch.disabled else None,))
+    await entity.async_set_relay(call.data["state"])
 
 
 @callback
@@ -31,13 +56,7 @@ def async_register_batch_action(hass: HomeAssistant) -> None:
             )
         states = turn_on | turn_off
 
-        if user_id := call.context.user_id:
-            if (user := await hass.auth.async_get_user(user_id)) is None:
-                raise UnknownUser(context=call.context)
-            if not user.is_admin:
-                for entity_id in states:
-                    if not user.permissions.check_entity(entity_id, POLICY_CONTROL):
-                        raise Unauthorized(context=call.context, entity_id=entity_id, permission=POLICY_CONTROL)
+        await _async_require_relay_control(call, states)
 
         # TIS SmartBus supports a single gateway config entry.
         entry = next(

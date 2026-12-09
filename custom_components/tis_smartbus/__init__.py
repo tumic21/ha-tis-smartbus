@@ -25,7 +25,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     from homeassistant.const import STATE_OFF, STATE_ON
     from homeassistant.helpers import service
 
-    from .relay_service import async_register_batch_action
+    from .relay_service import async_register_batch_action, async_set_relay_from_sensor
 
     service.async_register_platform_entity_service(
         hass,
@@ -34,7 +34,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         entity_domain="sensor",
         entity_device_classes=("enum",),
         schema={probatio.Required("state"): probatio.In((STATE_ON, STATE_OFF))},
-        func="async_set_relay",
+        func=async_set_relay_from_sensor,
     )
     async_register_batch_action(hass)
     return True

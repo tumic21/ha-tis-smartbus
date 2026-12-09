@@ -56,6 +56,11 @@ class TISOutputLevel(TISChannelEntity[int], SensorEntity):
             )}
         return None
 
+    @property
+    def relay_unique_id(self) -> str:
+        """Return the registry key of the switch controlling this output."""
+        return self._module.channel_unique_id(self.coordinator.entry_id, "relay", self._channel)
+
     async def async_set_relay(self, state: str) -> None:
         """Set the approved relay and publish its confirmed state."""
         await self.coordinator.async_set_relay(self._address, self._channel, state == STATE_ON)
