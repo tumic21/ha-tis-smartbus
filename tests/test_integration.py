@@ -1,11 +1,11 @@
 """Exercise setup, polling, discovery, and relay control with a mocked gateway."""
 
-from asyncio import gather
+from asyncio import Event, create_task, gather, timeout
 from dataclasses import replace
 from tempfile import TemporaryDirectory
 from types import MappingProxyType, SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import Mock, create_autospec, patch
+from unittest.mock import ANY, Mock, create_autospec, patch
 
 from homeassistant.config_entries import (
     SOURCE_RECONFIGURE,
@@ -39,7 +39,7 @@ from custom_components.tis_smartbus.const import (
     STALE_AFTER,
 )
 from custom_components.tis_smartbus.coordinator import TISCoordinator
-from custom_components.tis_smartbus.gateway import TISGatewayClient
+from custom_components.tis_smartbus.gateway import OUTPUT_STATUS_REPLY, READ_INPUT_STATUS, READ_OUTPUT_STATUS, TISGatewayClient
 from custom_components.tis_smartbus.sensor import TISOutputLevel
 from custom_components.tis_smartbus.switch import async_setup_entry as async_setup_switches
 
@@ -127,7 +127,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.gateway.read_outputs.reset_mock()
         self.gateway.read_outputs.return_value = {}
         await self.coordinator.async_refresh()
-        self.gateway.read_outputs.assert_awaited_once_with([], 5.0)
+        self.gateway.read_outputs.assert_awaited_once_with([], 5.0, should_defer=ANY)
         self.assertNotIn(RELAY, self.coordinator.data.outputs)
         self.assertIn(INPUT, self.coordinator.data.inputs)
         with self.assertRaises(ServiceValidationError):
@@ -149,8 +149,8 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.gateway.read_inputs.return_value = {}
         self.gateway.read_outputs.return_value = {RELAY: [100]}
         await self.coordinator.async_refresh()
-        self.gateway.read_inputs.assert_awaited_once_with([], 5.0)
-        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0)
+        self.gateway.read_inputs.assert_awaited_once_with([], 5.0, should_defer=ANY)
+        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0, should_defer=ANY)
         self.assertEqual(self.coordinator.data.outputs[RELAY].values, (100,))
 
     async def test_polling_follows_enabled_input_and_output_entities(self) -> None:
@@ -173,25 +173,25 @@ class SmartBusTests(IsolatedAsyncioTestCase):
                 ("switch", "relay", None),
             )
         )
-        self.gateway.read_inputs.side_effect = lambda addresses, _: {address: ["closed"] for address in addresses}
-        self.gateway.read_outputs.side_effect = lambda addresses, _: {address: [100] for address in addresses}
+        self.gateway.read_inputs.side_effect = lambda addresses, _, **kwargs: {address: ["closed"] for address in addresses}
+        self.gateway.read_outputs.side_effect = lambda addresses, _, **kwargs: {address: [100] for address in addresses}
         await self.coordinator.async_config_entry_first_refresh()
-        self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0)
-        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0)
+        self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0, should_defer=ANY)
+        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0, should_defer=ANY)
 
         registry.async_update_entity(switch_entry.entity_id, disabled_by=entity_registry.RegistryEntryDisabler.USER)
         self.gateway.reset_mock()
         await self.coordinator.async_refresh()
-        self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0)
-        self.gateway.read_outputs.assert_awaited_once_with([], 5.0)
+        self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0, should_defer=ANY)
+        self.gateway.read_outputs.assert_awaited_once_with([], 5.0, should_defer=ANY)
         self.assertEqual(self.coordinator.data.outputs, {})
 
         registry.async_update_entity(input_entry.entity_id, disabled_by=None)
         registry.async_update_entity(sensor_entry.entity_id, disabled_by=None)
         self.gateway.reset_mock()
         await self.coordinator.async_refresh()
-        self.gateway.read_inputs.assert_awaited_once_with([INPUT, RELAY], 5.0)
-        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0)
+        self.gateway.read_inputs.assert_awaited_once_with([INPUT, RELAY], 5.0, should_defer=ANY)
+        self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0, should_defer=ANY)
 
     async def test_options_verify_relays_without_enabled_outputs(self) -> None:
         await self.async_register_entry()
@@ -203,9 +203,9 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         )
         device_type = self.gateway.device_type_at.return_value
         self.gateway.device_type_at.return_value = None
-        self.gateway.read_outputs.side_effect = lambda addresses, _: {address: [0] for address in addresses}
+        self.gateway.read_outputs.side_effect = lambda addresses, _, **kwargs: {address: [0] for address in addresses}
         await self.coordinator.async_config_entry_first_refresh()
-        self.gateway.read_outputs.assert_awaited_once_with([], 5.0)
+        self.gateway.read_outputs.assert_awaited_once_with([], 5.0, should_defer=ANY)
         self.entry.runtime_data = self.coordinator
         self.entry._async_set_state(self.hass, ConfigEntryState.LOADED, None)
 
@@ -253,8 +253,8 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         registry.async_remove_device(relay_device.id)
         self.gateway.read_outputs.return_value = {}
         await self.coordinator.async_config_entry_first_refresh()
-        self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0)
-        self.gateway.read_outputs.assert_awaited_once_with([], 5.0)
+        self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0, should_defer=ANY)
+        self.gateway.read_outputs.assert_awaited_once_with([], 5.0, should_defer=ANY)
 
         with patch.object(self.hass.config_entries, "async_schedule_reload") as reload_entry:
             self.assertTrue(await async_remove_config_entry_device(self.hass, self.entry, input_device))
@@ -318,6 +318,49 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             self.assertEqual(self.coordinator.data.outputs[RELAY].values, (level,))
         self.assertEqual(listener.call_count, 2)
         self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
+
+    async def test_relay_command_defers_poll_retries_without_counting_a_miss(self) -> None:
+        await self.coordinator.async_config_entry_first_refresh()
+        client = TISGatewayClient(HOST)
+        self.coordinator._gateway = client
+        input_requested = Event()
+        sent = []
+        output = 0
+
+        def send(_socket, opcode, address, console, _source_ip, content=b""):
+            nonlocal output
+            sent.append((opcode, address))
+            if opcode == READ_INPUT_STATUS:
+                input_requested.set()
+            elif opcode == OpCode.SINGLE_CHANNEL:
+                output = content[1]
+            else:
+                self.assertEqual(opcode, READ_OUTPUT_STATUS)
+                client._pending[OUTPUT_STATUS_REPLY, address](SimpleNamespace(
+                    tgt_subnet=console[0], tgt_device=console[1], device_type=0, content=bytes((1, output)),
+                ))
+
+        with (
+            patch.object(client, "connect"),
+            patch.object(client, "_active_socket"),
+            patch.object(client, "_send", side_effect=send),
+            patch.object(client, "device_type_at", return_value=self.gateway.device_type_at.return_value),
+        ):
+            async with timeout(1):
+                refresh = create_task(self.coordinator.async_refresh())
+                await input_requested.wait()
+                await self.coordinator.async_set_relays({(RELAY, 1): True})
+                await refresh
+
+        self.assertEqual(sent, [
+            (READ_INPUT_STATUS, INPUT),
+            (READ_OUTPUT_STATUS, RELAY),
+            (OpCode.SINGLE_CHANNEL, RELAY),
+            (READ_OUTPUT_STATUS, RELAY),
+        ])
+        self.assertEqual(self.coordinator.data.inputs[INPUT].values, ("closed",))
+        self.assertEqual(self.coordinator.data.outputs[RELAY].values, (100,))
+        self.assertEqual(self.coordinator._input_retries, {})
 
     async def test_batch_relay_action_reads_each_module_once_per_phase(self) -> None:
         await self.async_register_entry()
@@ -655,8 +698,8 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             patch("custom_components.tis_smartbus.entity.monotonic", side_effect=clock),
         ):
             await coordinator.async_config_entry_first_refresh()
-            self.gateway.read_inputs.assert_awaited_once_with([INPUT], 7.5)
-            self.gateway.read_outputs.assert_awaited_once_with([RELAY], 7.5)
+            self.gateway.read_inputs.assert_awaited_once_with([INPUT], 7.5, should_defer=ANY)
+            self.gateway.read_outputs.assert_awaited_once_with([RELAY], 7.5, should_defer=ANY)
             self.gateway.read_outputs.reset_mock()
             self.gateway.write_output_and_read_levels.return_value = [100]
 
@@ -754,11 +797,11 @@ class SmartBusTests(IsolatedAsyncioTestCase):
                     clock.return_value = now
                     self.gateway.reset_mock()
                     self.gateway.read_outputs.side_effect = (
-                        lambda addresses, _, reply=levels: dict.fromkeys(addresses, reply)
+                        lambda addresses, _, reply=levels, **kwargs: dict.fromkeys(addresses, reply)
                     )
                     await self.coordinator.async_refresh()
-                    self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0)
-                    self.gateway.read_outputs.assert_awaited_once_with([RELAY] if request_outputs else [], 5.0)
+                    self.gateway.read_inputs.assert_awaited_once_with([INPUT], 5.0, should_defer=ANY)
+                    self.gateway.read_outputs.assert_awaited_once_with([RELAY] if request_outputs else [], 5.0, should_defer=ANY)
                     self.assertEqual(self.coordinator.data.inputs[INPUT].observed_since, now)
                     self.assertEqual(relay.available, now < 100 + STALE_AFTER or now >= 275)
 

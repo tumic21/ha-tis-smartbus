@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 BusAddress = tuple[int, int]
 Value = TypeVar("Value", int, str)
+ShouldDefer = Callable[[BusAddress, bool], bool]
 
 TISAPI_CONSOLE_ADDRESS = (1, 254)
 SMARTBUS_CONSOLE_ADDRESS = (200, 200)
@@ -33,6 +34,10 @@ READ_OUTPUT_STATUS = 0x0033
 OUTPUT_STATUS_REPLY = 0x0034
 INPUT_STATES = {0: "closed", 1: "open", 2: "disabled"}
 INPUT_COUNTS = {0x0076: (4,), 0x2332: range(4)}
+
+
+class _ReadDeferred(Exception):
+    """An interactive relay command took precedence over this poll."""
 
 
 def parse_bus_address(value: str) -> BusAddress:
@@ -97,6 +102,7 @@ class TISGatewayClient:
         self._discovery_lock = asyncio.Lock()
         self._request_locks: dict[tuple[int, BusAddress], asyncio.Lock] = defaultdict(asyncio.Lock)
         self._pending: dict[tuple[int, BusAddress], Callable[[Telegram], None]] = {}
+        self._deferred_output_deadlines: dict[BusAddress, float] = {}
         self._waiters: set[asyncio.Future[Any]] = set()
         self._discovery: Callable[[Telegram], None] | None = None
         self._device_types: dict[BusAddress, int] = {}
@@ -241,43 +247,67 @@ class TISGatewayClient:
         return lookup(code) if code is not None else None
 
     async def read_inputs(
-        self, addresses: list[BusAddress], timeout: float = DEFAULT_TIMEOUT,
+        self, addresses: list[BusAddress], timeout: float = DEFAULT_TIMEOUT, *,
+        should_defer: ShouldDefer | None = None,
     ) -> dict[BusAddress, list[str] | None]:
-        return await self.read_status(addresses, READ_INPUT_STATUS, INPUT_STATUS_REPLY, decode_inputs, timeout)
+        return await self.read_status(
+            addresses, READ_INPUT_STATUS, INPUT_STATUS_REPLY, decode_inputs, timeout, should_defer=should_defer,
+        )
 
     async def read_outputs(
-        self, addresses: list[BusAddress], timeout: float = DEFAULT_TIMEOUT,
+        self, addresses: list[BusAddress], timeout: float = DEFAULT_TIMEOUT, *,
+        should_defer: ShouldDefer | None = None,
     ) -> dict[BusAddress, list[int] | None]:
-        return await self.read_status(addresses, READ_OUTPUT_STATUS, OUTPUT_STATUS_REPLY, decode_outputs, timeout)
+        return await self.read_status(
+            addresses, READ_OUTPUT_STATUS, OUTPUT_STATUS_REPLY, decode_outputs, timeout, should_defer=should_defer,
+        )
 
     async def read_status(
         self, addresses: list[BusAddress], request_opcode: int, reply_opcode: int,
-        decode: Callable[[int, bytes], list[Value] | None], timeout: float,
+        decode: Callable[[int, bytes], list[Value] | None], timeout: float, *,
+        should_defer: ShouldDefer | None = None,
     ) -> dict[BusAddress, list[Value] | None]:
         """Read a batch under a shared deadline, retaining replies from healthy modules."""
         sock = self._active_socket()
-        deadline = asyncio.get_running_loop().time() + timeout
+        loop = asyncio.get_running_loop()
+        if reply_opcode == OUTPUT_STATUS_REPLY:
+            now = loop.time()
+            self._deferred_output_deadlines = {
+                address: until for address, until in self._deferred_output_deadlines.items() if until > now
+            }
+            if should_defer is None:
+                # A later relay command may target a module whose earlier poll was interrupted.
+                # Its status replies do not carry a request ID, so let that request expire first.
+                until = max((self._deferred_output_deadlines.get(address, now) for address in addresses), default=now)
+                if until > now:
+                    await asyncio.sleep(until - now)
+        deadline = loop.time() + timeout
         console = TISAPI_CONSOLE_ADDRESS
         if console in addresses:
             console = SMARTBUS_CONSOLE_ADDRESS
 
-        async def read_one(address: BusAddress) -> list[Value] | None:
+        async def read_one(address: BusAddress) -> tuple[BusAddress, list[Value] | None] | None:
             address_console = TISAPI_CONSOLE_ADDRESS if address == console else console
             async with self._reserve(reply_opcode, address, deadline) as reserved:
                 if not reserved:
+                    return address, None
+                try:
+                    levels = await self._poll(
+                        sock, address, address_console, request_opcode, reply_opcode, decode, deadline,
+                        should_defer=should_defer,
+                    )
+                except _ReadDeferred:
                     return None
-                return await self._poll(
-                    sock, address, address_console, request_opcode, reply_opcode, decode, deadline,
-                )
+                return address, levels
 
-        tasks = {address: asyncio.create_task(read_one(address)) for address in dict.fromkeys(addresses)}
+        tasks = [asyncio.create_task(read_one(address)) for address in dict.fromkeys(addresses)]
         try:
-            await asyncio.gather(*tasks.values())
-            return {address: task.result() for address, task in tasks.items()}
+            results = await asyncio.gather(*tasks)
+            return dict(result for result in results if result is not None)
         finally:
-            for task in tasks.values():
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     @asynccontextmanager
     async def _reserve(
@@ -297,7 +327,8 @@ class TISGatewayClient:
 
     async def _poll(
         self, sock: socket.socket, address: BusAddress, console: BusAddress, request_opcode: int,
-        reply_opcode: int, decode: Callable[[int, bytes], list[Value] | None], deadline: float,
+        reply_opcode: int, decode: Callable[[int, bytes], list[Value] | None], deadline: float, *,
+        should_defer: ShouldDefer | None = None,
     ) -> list[Value] | None:
         loop = asyncio.get_running_loop()
         fast_until = loop.time() + FAST_POLL_DURATION
@@ -326,6 +357,10 @@ class TISGatewayClient:
                     async with self._send_lock:
                         if result.done():
                             return result.result()
+                        if should_defer is not None and should_defer(address, attempt > 0):
+                            if attempt and reply_opcode == OUTPUT_STATUS_REPLY:
+                                self._deferred_output_deadlines[address] = deadline
+                            raise _ReadDeferred
                         now = loop.time()
                         if now >= deadline:
                             return None

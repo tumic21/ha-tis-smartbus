@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections import Counter
+from collections.abc import AsyncIterator, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib.resources import files
@@ -171,6 +172,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         self._entity_registry = entity_registry.async_get(hass)
         self._gateway = TISGatewayClient(self.host)
         self._poll_lock = asyncio.Lock()
+        self._relay_waiters: Counter[BusAddress] = Counter()
         self._input_retries: dict[BusAddress, PollRetry] = {}
         self._output_retries: dict[BusAddress, PollRetry] = {}
         self._expiry: asyncio.TimerHandle | None = None
@@ -218,6 +220,24 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         self.gateway_device_id = gateway.id
 
     @asynccontextmanager
+    async def _prioritize_relays(self, addresses: Collection[BusAddress]) -> AsyncIterator[None]:
+        self._relay_waiters.update(addresses)
+        try:
+            yield
+        finally:
+            for address in addresses:
+                self._relay_waiters[address] -= 1
+                if not self._relay_waiters[address]:
+                    del self._relay_waiters[address]
+
+    def _defer_input_poll(self, _address: BusAddress, _sent: bool) -> bool:
+        return bool(self._relay_waiters)
+
+    def _defer_output_poll(self, address: BusAddress, sent: bool) -> bool:
+        # Finish an outstanding read of a relay that is about to be controlled.
+        return bool(self._relay_waiters) and (not sent or address not in self._relay_waiters)
+
+    @asynccontextmanager
     async def async_gateway(self) -> AsyncIterator[TISGatewayClient]:
         """Reserve the gateway while polling or probing modules."""
         async with self._poll_lock:
@@ -250,14 +270,16 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 # Keep prior readings during backoff and let them expire normally.
                 inputs: dict[BusAddress, list[str] | None] = dict.fromkeys(input_addresses)
                 outputs: dict[BusAddress, list[int] | None] = dict.fromkeys(output_addresses)
+                deferred = False
                 if due_inputs or due_outputs:
                     await gateway.connect()
                     # A slow module must not extend the freshness of earlier replies.
                     started_at = monotonic()
                     input_replies, output_replies = await asyncio.gather(
-                        gateway.read_inputs(due_inputs, self._read_timeout),
-                        gateway.read_outputs(due_outputs, self._read_timeout),
+                        gateway.read_inputs(due_inputs, self._read_timeout, should_defer=self._defer_input_poll),
+                        gateway.read_outputs(due_outputs, self._read_timeout, should_defer=self._defer_output_poll),
                     )
+                    deferred = len(input_replies) < len(due_inputs) or len(output_replies) < len(due_outputs)
                     finished_at = monotonic()
                     _record_replies(self._input_retries, input_replies, finished_at)
                     _record_replies(self._output_retries, output_replies, finished_at)
@@ -273,6 +295,8 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     values is not None for replies in (inputs, outputs) for values in replies.values()
                 )
                 if not received_status:
+                    if deferred and self.last_update_success and self.data is not None:
+                        return readings
                     now = monotonic()
                     if not any(
                         reading.expires_at > now
@@ -375,7 +399,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
 
         requested = {}
         try:
-            async with self.async_gateway() as gateway:
+            async with self._prioritize_relays({address for address, _ in changes}), self.async_gateway() as gateway:
                 modules = {module.address: module for module in self.modules}
                 for (address, channel), on in changes.items():
                     self._require_writable_relay(modules.get(address), address, channel)
@@ -437,7 +461,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         """Verify the approved target, write once, and publish the confirmed status."""
         placeholders = {"address": f"{address[0]}.{address[1]}", "channel": str(channel)}
         level = 100 if on else 0
-        async with self._poll_lock:
+        async with self._prioritize_relays((address,)), self._poll_lock:
             module = next((module for module in self.modules if module.address == address), None)
             self._require_writable_relay(module, address, channel)
             assert module is not None
