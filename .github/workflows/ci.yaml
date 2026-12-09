@@ -57,10 +57,8 @@ jobs:
         run: |
           created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --jq '.created_at // error("Missing workflow run creation time")')
-          utc_datetime=$(date -u -d "$created_at" '+%Y%m%d %H%M%S')
-          read -r utc_date utc_time <<< "$utc_datetime"
-          # Convert from decimal to remove leading zeros from the time component.
-          printf 'tag=%s.%d.%s\n' "$utc_date" "$((10#$utc_time))" "$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+          utc_date=$(date -u -d "$created_at" '+%Y%m%d')
+          printf 'tag=%s.%s\n' "$utc_date" "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
 
       - name: Publish a stable GitHub release
         shell: bash
