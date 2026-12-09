@@ -2,6 +2,7 @@
 
 from asyncio import Event, create_task, gather, timeout
 from dataclasses import replace
+from json import dumps
 from tempfile import TemporaryDirectory
 from types import MappingProxyType, SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -41,6 +42,7 @@ from custom_components.tis_smartbus.const import (
     STALE_AFTER,
 )
 from custom_components.tis_smartbus.coordinator import TISCoordinator
+from custom_components.tis_smartbus.diagnostics import async_get_config_entry_diagnostics
 from custom_components.tis_smartbus.gateway import (
     INPUT_STATUS_REPLY,
     OUTPUT_STATUS_REPLY,
@@ -1108,6 +1110,23 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertTrue(self.coordinator.last_update_success)
         self.assertEqual(self.coordinator.data.inputs[INPUT].observed_since, 100)
         self.assertEqual(self.coordinator.data.outputs[RELAY].values, (100,))
+
+    async def test_diagnostics_omit_addresses_and_channel_states(self) -> None:
+        await self.async_register_entry()
+        result = await async_get_config_entry_diagnostics(self.hass, self.entry)
+        self.assertIsNone(result["last_poll_succeeded"])
+        self.assertEqual(result["module_count"], 2)
+
+        await self.coordinator.async_config_entry_first_refresh()
+        self.entry.runtime_data = self.coordinator
+        self.entry._async_set_state(self.hass, ConfigEntryState.LOADED, None)
+        result = await async_get_config_entry_diagnostics(self.hass, self.entry)
+        self.assertTrue(result["last_poll_succeeded"])
+        self.assertEqual(result["cached_input_module_count"], 1)
+        self.assertEqual(result["cached_output_module_count"], 1)
+        serialized = dumps(result)
+        for value in (HOST, RELAY_KEY, RELAY_MODEL, "closed", "other_option", self.entry.entry_id):
+            self.assertNotIn(value, serialized)
 
     async def test_unconfirmed_relay_write_is_sent_once(self) -> None:
         await self.coordinator.async_config_entry_first_refresh()
