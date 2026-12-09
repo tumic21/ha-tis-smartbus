@@ -490,12 +490,22 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 translation_placeholders={"address": f"{address[0]}.{address[1]}", "channel": str(channel)},
             )
 
+    def _require_current_writable_relay(self, address: BusAddress, channel: int) -> None:
+        module = next((module for module in self.modules if module.address == address), None)
+        self._require_writable_relay(module, address, channel)
+
     async def async_set_relays(self, changes: dict[tuple[BusAddress, int], bool]) -> None:
         """Validate the batch and verify the final states once per module."""
         if not changes:
             return
 
         requested = {}
+        attempted: set[BusAddress] = set()
+
+        def before_send(address: BusAddress, channel: int) -> None:
+            self._require_current_writable_relay(address, channel)
+            attempted.add(address)
+
         try:
             async with self._prioritize_relays({address for address, _ in changes}), self.async_gateway() as gateway:
                 modules = {module.address: module for module in self.modules}
@@ -511,7 +521,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     module = modules[address]
                     for channel, level in channels.items():
                         placeholders = {"address": module.address_text, "channel": str(channel)}
-                        self._require_writable_relay(module, address, channel)
+                        self._require_current_writable_relay(address, channel)
                         if levels is None or len(levels) < channel:
                             self._publish_outputs(before)
                             raise HomeAssistantError(
@@ -533,7 +543,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
 
                 # A delayed reply from one module must not make another readback look newer.
                 confirmation_started = monotonic()
-                after = await gateway.write_outputs_and_read_levels(pending, self._read_timeout)
+                after = await gateway.write_outputs_and_read_levels(pending, self._read_timeout, before_send=before_send)
                 confirmations = {address: after.get(address) for address in pending}
                 confirmed_since = {}
                 failed = []
@@ -554,6 +564,14 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                         translation_domain=DOMAIN, translation_key="relay_batch_unconfirmed",
                         translation_placeholders={"relays": ", ".join(failed)},
                     )
+        except ServiceValidationError as error:
+            if not attempted:
+                raise
+            if not self._stopping:
+                self._publish_outputs(dict.fromkeys(attempted))
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="relay_batch_approval_changed",
+            ) from error
         except (OSError, asyncio.CancelledError) as error:
             if requested and not self._stopping:
                 self._publish_outputs(dict.fromkeys(requested))
@@ -630,14 +648,16 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     translation_domain=DOMAIN, translation_key="relay_module_changed",
                     translation_placeholders=placeholders,
                 )
-            self._require_writable_relay(module, address, channel)
+            self._require_current_writable_relay(address, channel)
             if levels[channel - 1] == level:
                 self._publish_output_levels(address, levels)
                 return
 
             confirmation_started = monotonic()
             try:
-                levels = await self._gateway.write_output_and_read_levels(address, channel, level, self._read_timeout)
+                levels = await self._gateway.write_output_and_read_levels(
+                    address, channel, level, self._read_timeout, before_send=self._require_current_writable_relay,
+                )
             except asyncio.CancelledError:
                 if not self._stopping:
                     self._publish_output_levels(address, None)

@@ -189,6 +189,9 @@
     "relay_batch_communication_error": {
       "message": "Communication with the TIS gateway failed during the relay batch. Some relays may already have changed."
     },
+    "relay_batch_approval_changed": {
+      "message": "Relay control became unavailable during the batch. Some relays may already have changed."
+    },
     "relay_batch_unconfirmed": {
       "message": "The gateway did not confirm the requested state for these relays: {relays}."
     }

@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 BusAddress = tuple[int, int]
 Value = TypeVar("Value", int, str)
 ShouldDefer = Callable[[BusAddress, bool], bool]
+BeforeWrite = Callable[[BusAddress, int], None]
 type ReplyCallback[T] = Callable[[BusAddress, list[T]], None]
 
 TISAPI_CONSOLE_ADDRESS = (1, 254)
@@ -410,6 +411,7 @@ class TISGatewayClient:
 
     async def write_output_and_read_levels(
         self, address: BusAddress, channel: int, level: int, timeout: float = DEFAULT_TIMEOUT,
+        *, before_send: BeforeWrite | None = None,
     ) -> list[int] | None:
         """Send one command and return the module's resulting output status."""
         from tis_smartbus import OpCode
@@ -429,6 +431,8 @@ class TISGatewayClient:
                     async with self._send_lock:
                         if loop.time() >= deadline:
                             return None
+                        if before_send is not None:
+                            before_send(address, channel)
                         await self._send(
                             sock, OpCode.SINGLE_CHANNEL, address, console,
                             self._local_ip, single_channel(channel, level),
@@ -441,6 +445,7 @@ class TISGatewayClient:
 
     async def write_outputs_and_read_levels(
         self, changes: dict[BusAddress, dict[int, int]], timeout: float = DEFAULT_TIMEOUT,
+        *, before_send: BeforeWrite | None = None,
     ) -> dict[BusAddress, list[int] | None]:
         """Send each requested write once, then read status for the affected modules."""
         from tis_smartbus import OpCode
@@ -451,15 +456,17 @@ class TISGatewayClient:
             console = SMARTBUS_CONSOLE_ADDRESS if address == TISAPI_CONSOLE_ADDRESS else TISAPI_CONSOLE_ADDRESS
             for channel, level in channels.items():
                 _validate_output_change(address, channel, level)
-                commands.append((address, console, single_channel(channel, level)))
+                commands.append((address, channel, console, single_channel(channel, level)))
         if not commands:
             return {}
 
         sock = self._active_socket()
         async with self._send_lock:
-            for index, (address, console, content) in enumerate(commands):
+            for index, (address, channel, console, content) in enumerate(commands):
                 if index:
                     await asyncio.sleep(RELAY_WRITE_INTERVAL)
                 async with asyncio.timeout(timeout):
+                    if before_send is not None:
+                        before_send(address, channel)
                     await self._send(sock, OpCode.SINGLE_CHANNEL, address, console, self._local_ip, content)
         return await self.read_outputs([address for address, channels in changes.items() if channels], timeout)

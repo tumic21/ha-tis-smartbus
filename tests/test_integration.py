@@ -556,7 +556,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
 
                 self.gateway.read_outputs.assert_awaited_once_with([address], 5.0)
                 self.gateway.write_outputs_and_read_levels.assert_awaited_once_with(
-                    {address: dict.fromkeys(range(1, 12), level)}, 5.0,
+                    {address: dict.fromkeys(range(1, 12), level)}, 5.0, before_send=ANY,
                 )
                 self.gateway.write_output_and_read_levels.assert_not_awaited()
                 self.assertEqual(self.coordinator.data.outputs[address].values, tuple(final_levels))
@@ -650,6 +650,37 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.translation_key, "relay_batch_unconfirmed")
         self.assertEqual(self.coordinator.data.outputs[RELAY].values, (0,))
 
+    async def test_batch_stops_sending_when_approval_changes(self) -> None:
+        await self.async_register_entry()
+        modules = [self.entry.data[CONF_MODULES][0], {**self.entry.data[CONF_MODULES][1], "output_count": 2}]
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={**self.entry.data, CONF_MODULES: modules},
+            options={**self.entry.options, CONF_WRITABLE_RELAYS: [RELAY_KEY, "1.3:2"]},
+        )
+        await self.coordinator.async_config_entry_first_refresh()
+        client = TISGatewayClient(HOST)
+        self.coordinator._gateway = client
+
+        def revoke_approval(*args):
+            self.hass.config_entries.async_update_entry(
+                self.entry, options={**self.entry.options, CONF_WRITABLE_RELAYS: []},
+            )
+
+        with (
+            patch.object(client, "connect"),
+            patch.object(client, "_active_socket"),
+            patch.object(client, "_send", side_effect=revoke_approval) as writes,
+            patch.object(client, "read_outputs", return_value={RELAY: [0, 0]}),
+            patch.object(client, "device_type_at", return_value=self.gateway.device_type_at.return_value),
+            self.assertRaises(HomeAssistantError) as error,
+        ):
+            await self.coordinator.async_set_relays({(RELAY, 1): True, (RELAY, 2): True})
+
+        self.assertEqual(error.exception.translation_key, "relay_batch_approval_changed")
+        writes.assert_awaited_once()
+        self.assertNotIn(RELAY, self.coordinator.data.outputs)
+
     async def test_relay_action_targets_the_same_sensor_after_permission_changes(self) -> None:
         await self.async_register_entry()
         await self.coordinator.async_config_entry_first_refresh()
@@ -681,7 +712,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             await self.hass.services.async_call(
                 DOMAIN, SERVICE_SET_RELAY, {"state": "off"}, target=target, blocking=True,
             )
-        self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 5.0)
+        self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 5.0, before_send=ANY)
         self.assertEqual(relay.native_value, "on")
         self.assertEqual(relay.unique_id, relay_unique_id)
         self.assertEqual(relay.extra_state_attributes, {"writable": False})
@@ -774,14 +805,14 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         await switch.async_toggle()
         self.assertTrue(switch.is_on)
         self.assertEqual(sensor.native_value, "on")
-        self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 5.0)
+        self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 5.0, before_send=ANY)
 
         self.gateway.read_outputs.return_value = {RELAY: [100]}
         self.gateway.write_output_and_read_levels.return_value = [0]
         await switch.async_toggle()
         self.assertFalse(switch.is_on)
         self.assertEqual(sensor.native_value, "off")
-        self.gateway.write_output_and_read_levels.assert_awaited_with(RELAY, 1, 0, 5.0)
+        self.gateway.write_output_and_read_levels.assert_awaited_with(RELAY, 1, 0, 5.0, before_send=ANY)
         self.assertEqual(self.gateway.write_output_and_read_levels.await_count, 2)
 
         self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, CONF_WRITABLE_RELAYS: []})
@@ -943,7 +974,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             clock.return_value = 110
             await coordinator.async_set_relay(RELAY, 1, True)
             self.gateway.read_outputs.assert_awaited_once_with([RELAY], 7.5)
-            self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 7.5)
+            self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 7.5, before_send=ANY)
             self.assertEqual(coordinator.data.outputs[RELAY].expires_at, 200)
 
             clock.return_value = 189
