@@ -8,6 +8,7 @@ from types import MappingProxyType, SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import ANY, AsyncMock, Mock, create_autospec, patch
 
+import probatio
 from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.config_entries import (
     SOURCE_RECONFIGURE,
@@ -23,7 +24,7 @@ from homeassistant.const import CONF_HOST, PERCENTAGE
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.data_entry_flow import AbortFlow, FlowResultType
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError, ServiceValidationError, Unauthorized
-from homeassistant.helpers import device_registry, entity_registry
+from homeassistant.helpers import config_validation, device_registry, entity_registry
 from homeassistant.helpers.storage import Store
 from tis_smartbus import Category, DiscoveredDevice, OpCode, lookup
 
@@ -1141,7 +1142,6 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             self.assertEqual(form["data_schema"]({}), {
                 CONF_POLL_INTERVAL: 5.0, CONF_READ_TIMEOUT: 5.0, CONF_STALE_AFTER: 60.0,
                 CONF_PRE_WRITE_CACHE_MAX_AGE: 0.0,
-                "advanced_timing": {CONF_READ_RETRY_INTERVAL_MS: 75.0, CONF_RELAY_ACK_WINDOW_MS: 100.0},
             })
             self.assertNotIn(CONF_WRITABLE_RELAYS, form["data_schema"].schema)
 
@@ -1195,6 +1195,27 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(
             selector.config["options"], [{"value": RELAY_KEY, "label": "Kitchen lights · 1.3, channel 1"}],
         )
+
+    async def test_advanced_timing_form_serializes_section_defaults(self) -> None:
+        await self.async_register_entry()
+        flow = TISOptionsFlow()
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = "options-flow"
+        for saved, expected in (
+            ({}, {CONF_READ_RETRY_INTERVAL_MS: 75, CONF_RELAY_ACK_WINDOW_MS: 100}),
+            (
+                {CONF_READ_RETRY_INTERVAL_MS: 150, CONF_RELAY_ACK_WINDOW_MS: 0},
+                {CONF_READ_RETRY_INTERVAL_MS: 150, CONF_RELAY_ACK_WINDOW_MS: 0},
+            ),
+        ):
+            with self.subTest(saved=saved):
+                self.hass.config_entries.async_update_entry(self.entry, options=saved)
+                form = await flow.async_step_init()
+                fields = probatio.to_field_list(form["data_schema"], custom_serializer=config_validation.custom_serializer)
+                advanced = next(field for field in fields if field["name"] == "advanced_timing")
+                self.assertNotIn("default", advanced)
+                self.assertEqual({field["name"]: field["default"] for field in advanced["schema"]}, expected)
 
     async def test_saved_timings_apply_to_polling_and_relay_status(self) -> None:
         await self.async_register_entry()

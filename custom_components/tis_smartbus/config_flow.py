@@ -616,7 +616,7 @@ class TISOptionsFlow(OptionsFlowWithReload):
             schema[probatio.Optional(CONF_WRITABLE_RELAYS)] = SelectSelector(
                 SelectSelectorConfig(options=choices, multiple=True),
             )
-        schema[probatio.Optional(_ADVANCED_TIMING, default=dict)] = section(
+        schema[probatio.Optional(_ADVANCED_TIMING)] = section(
             probatio.Schema({
                 probatio.Required(CONF_READ_RETRY_INTERVAL_MS, default=advanced_timing[CONF_READ_RETRY_INTERVAL_MS]):
                     NumberSelector(NumberSelectorConfig(min=1, step="any", unit_of_measurement="ms")),
