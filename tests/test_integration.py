@@ -33,7 +33,11 @@ from custom_components.tis_smartbus.config_flow import TISConfigFlow, TISOptions
 from custom_components.tis_smartbus.const import (
     CONF_MODULES,
     CONF_MODULE_ADDRESSES,
+    CONF_POLL_INTERVAL,
+    CONF_PRE_WRITE_CACHE_MAX_AGE,
+    CONF_READ_RETRY_INTERVAL_MS,
     CONF_READ_TIMEOUT,
+    CONF_RELAY_ACK_WINDOW_MS,
     CONF_STALE_AFTER,
     CONF_WRITABLE_RELAYS,
     DOMAIN,
@@ -1134,11 +1138,19 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             patch.object(entries, "async_schedule_reload") as reload_entry,
         ):
             form = await entries.options.async_init(self.entry.entry_id)
-            self.assertEqual(form["data_schema"]({}), {CONF_READ_TIMEOUT: 5.0, CONF_STALE_AFTER: 60.0})
+            self.assertEqual(form["data_schema"]({}), {
+                CONF_POLL_INTERVAL: 5.0, CONF_READ_TIMEOUT: 5.0, CONF_STALE_AFTER: 60.0,
+                CONF_PRE_WRITE_CACHE_MAX_AGE: 0.0,
+                "advanced_timing": {CONF_READ_RETRY_INTERVAL_MS: 75.0, CONF_RELAY_ACK_WINDOW_MS: 100.0},
+            })
             self.assertNotIn(CONF_WRITABLE_RELAYS, form["data_schema"].schema)
 
             invalid = await entries.options.async_configure(form["flow_id"], {CONF_READ_TIMEOUT: float("inf")})
             self.assertEqual(invalid["errors"], {CONF_READ_TIMEOUT: "invalid_timing"})
+            invalid = await entries.options.async_configure(form["flow_id"], {
+                "advanced_timing": {CONF_READ_RETRY_INTERVAL_MS: float("inf")},
+            })
+            self.assertEqual(invalid["errors"], {"base": "invalid_advanced_timing"})
             reload_entry.assert_not_called()
 
             result = await entries.options.async_configure(form["flow_id"], {
@@ -1148,6 +1160,8 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
         self.assertEqual(self.entry.options, {
             "other_option": True, CONF_READ_TIMEOUT: 7.5, CONF_STALE_AFTER: 90.0,
+            CONF_POLL_INTERVAL: 5.0, CONF_PRE_WRITE_CACHE_MAX_AGE: 0.0,
+            CONF_READ_RETRY_INTERVAL_MS: 75.0, CONF_RELAY_ACK_WINDOW_MS: 100.0,
         })
         reload_entry.assert_called_once_with(self.entry.entry_id)
 
@@ -1192,10 +1206,14 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             form = await entries.options.async_init(self.entry.entry_id)
             await entries.options.async_configure(form["flow_id"], {
                 CONF_READ_TIMEOUT: 7.5, CONF_STALE_AFTER: 90.0,
+                CONF_POLL_INTERVAL: 3.0, CONF_PRE_WRITE_CACHE_MAX_AGE: 2.0,
+                "advanced_timing": {CONF_READ_RETRY_INTERVAL_MS: 150, CONF_RELAY_ACK_WINDOW_MS: 0},
             })
         self.assertEqual(self.entry.options[CONF_WRITABLE_RELAYS], [RELAY_KEY])
-
-        coordinator = TISCoordinator(self.hass, self.entry)
+        with patch("custom_components.tis_smartbus.coordinator.TISGatewayClient", return_value=self.gateway) as gateway:
+            coordinator = TISCoordinator(self.hass, self.entry)
+        gateway.assert_called_once_with(HOST, retry_interval=0.15, ack_window=0)
+        self.assertEqual(coordinator.update_interval.total_seconds(), 3.0)
         self.addAsyncCleanup(coordinator.async_shutdown)
         channel = TISInput(coordinator, coordinator.modules[0], 1)
         with (
@@ -1218,6 +1236,108 @@ class SmartBusTests(IsolatedAsyncioTestCase):
             self.assertTrue(channel.available)
             clock.return_value = 190
             self.assertFalse(channel.available)
+
+    async def test_pre_write_cache_uses_recent_poll_receipt(self) -> None:
+        await self.async_register_entry()
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, CONF_PRE_WRITE_CACHE_MAX_AGE: 2.0},
+        )
+        coordinator = TISCoordinator(self.hass, self.entry)
+        self.addAsyncCleanup(coordinator.async_shutdown)
+        self.gateway.connection_generation = 1
+        self.gateway.write_output_and_read_levels.return_value = [100]
+        with patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock:
+            def poll(_addresses, _timeout, *, on_reply, **_kwargs):
+                clock.return_value = 101.6
+                on_reply(RELAY, [0])
+                return {RELAY: [0]}
+
+            self.gateway.read_outputs.side_effect = poll
+            await coordinator.async_config_entry_first_refresh()
+            self.assertEqual(coordinator.data.outputs[RELAY].observed_since, 100)
+            clock.return_value = 102.7
+            self.gateway.read_outputs.reset_mock()
+            await coordinator.async_set_relay(RELAY, 1, True)
+
+        self.gateway.read_outputs.assert_not_awaited()
+        self.gateway.write_output_and_read_levels.assert_awaited_once_with(RELAY, 1, 100, 5.0, before_send=ANY)
+        self.assertEqual(coordinator.data.outputs[RELAY].values, (100,))
+
+    async def test_pre_write_cache_falls_back_for_invalid_or_matching_snapshot(self) -> None:
+        await self.async_register_entry()
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, CONF_PRE_WRITE_CACHE_MAX_AGE: 2.0},
+        )
+        coordinator = TISCoordinator(self.hass, self.entry)
+        self.addAsyncCleanup(coordinator.async_shutdown)
+        with patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock:
+            for reason in ("expired", "reconnected", "missed", "at target"):
+                with self.subTest(reason=reason):
+                    clock.return_value = 100
+                    self.gateway.connection_generation = 1
+                    self.gateway.write_output_and_read_levels.reset_mock()
+                    self.gateway.write_output_and_read_levels.return_value = [100]
+                    polled_level = 100 if reason == "at target" else 0
+
+                    def poll(_addresses, _timeout, *, on_reply, **_kwargs):
+                        on_reply(RELAY, [polled_level])
+                        return {RELAY: [polled_level]}
+
+                    self.gateway.read_outputs.side_effect = poll
+                    await coordinator.async_refresh()
+                    self.gateway.read_outputs.side_effect = None
+                    if reason == "missed":
+                        self.gateway.read_outputs.return_value = {RELAY: None}
+                        await coordinator.async_refresh()
+                    elif reason == "reconnected":
+                        self.gateway.connection_generation = 2
+                    elif reason == "expired":
+                        clock.return_value = 102
+                    self.gateway.read_outputs.return_value = {RELAY: [0]}
+                    self.gateway.read_outputs.reset_mock()
+                    await coordinator.async_set_relay(RELAY, 1, True)
+                    self.gateway.read_outputs.assert_awaited_once_with([RELAY], 5.0)
+                    self.gateway.write_output_and_read_levels.assert_awaited_once_with(
+                        RELAY, 1, 100, 5.0, before_send=ANY,
+                    )
+
+    async def test_relay_batch_rechecks_cache_after_reading_other_modules(self) -> None:
+        await self.async_register_entry()
+        other = (1, 4)
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={**self.entry.data, CONF_MODULES: [
+                *self.entry.data[CONF_MODULES], {**self.entry.data[CONF_MODULES][1], "device": 4},
+            ]},
+            options={
+                **self.entry.options, CONF_PRE_WRITE_CACHE_MAX_AGE: 2.0,
+                CONF_WRITABLE_RELAYS: [RELAY_KEY, "1.4:1"],
+            },
+        )
+        coordinator = TISCoordinator(self.hass, self.entry)
+        self.addAsyncCleanup(coordinator.async_shutdown)
+        self.gateway.connection_generation = 1
+        self.gateway.write_outputs_and_read_levels.return_value = {RELAY: [100], other: [100]}
+
+        with patch("custom_components.tis_smartbus.coordinator.monotonic", return_value=100) as clock:
+            for delay in (0.5, 2.1):
+                with self.subTest(delay=delay):
+                    clock.return_value = 100
+
+                    def read_outputs(addresses, _timeout, *, on_reply=None, **_kwargs):
+                        if on_reply is not None:
+                            on_reply(RELAY, [0])
+                            return {RELAY: [0], other: None}
+                        if other in addresses:
+                            clock.return_value += delay
+                        return {address: [0] for address in addresses}
+
+                    self.gateway.read_outputs.side_effect = read_outputs
+                    await coordinator.async_refresh()
+                    self.gateway.read_outputs.reset_mock()
+                    await coordinator.async_set_relays({(RELAY, 1): True, (other, 1): True})
+                    read_addresses = [call.args[0] for call in self.gateway.read_outputs.await_args_list]
+                    self.assertEqual(read_addresses, [[other]] if delay < 2 else [[other], [RELAY]])
 
     async def test_silent_bus_defers_setup(self) -> None:
         self.gateway.read_inputs.return_value = {INPUT: None}
@@ -1327,6 +1447,10 @@ class SmartBusTests(IsolatedAsyncioTestCase):
         result = await async_get_config_entry_diagnostics(self.hass, self.entry)
         self.assertIsNone(result["last_poll_succeeded"])
         self.assertEqual(result["module_count"], 2)
+        self.assertEqual(result["poll_interval_seconds"], 5.0)
+        self.assertEqual(result["pre_write_cache_max_age_seconds"], 0.0)
+        self.assertEqual(result["read_retry_interval_ms"], 75)
+        self.assertEqual(result["relay_ack_window_ms"], 100)
 
         await self.coordinator.async_config_entry_first_refresh()
         self.entry.runtime_data = self.coordinator

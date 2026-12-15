@@ -86,7 +86,7 @@ class RelayAcknowledgmentTests(IsolatedAsyncioTestCase):
                 self.status([0, 100, 0, 0])
 
         with (
-            patch("custom_components.tis_smartbus.gateway.RELAY_ACK_WINDOW", 0.02),
+            patch.object(self.client, "_ack_window", 0.02),
             patch.object(self.client, "_send", side_effect=send) as send_mock,
         ):
             self.assertEqual(await self.client.write_output_and_read_levels(RELAY, 1, 100), [0, 100, 0, 0])
@@ -101,7 +101,7 @@ class RelayAcknowledgmentTests(IsolatedAsyncioTestCase):
             else:
                 self.status([0, 0, 0, 0])
 
-        self.enterContext(patch("custom_components.tis_smartbus.gateway.RELAY_ACK_WINDOW", 10))
+        self.enterContext(patch.object(self.client, "_ack_window", 10))
         send_mock = self.enterContext(patch.object(self.client, "_send", side_effect=send))
         async with asyncio.timeout(2):
             self.assertEqual(await self.client.write_output_and_read_levels(RELAY, 1, 100), [0, 0, 0, 0])
@@ -114,15 +114,38 @@ class RelayAcknowledgmentTests(IsolatedAsyncioTestCase):
             if opcode == READ_OUTPUT_STATUS:
                 self.status([100, 0, 0, 0])
 
-        self.enterContext(patch("custom_components.tis_smartbus.gateway.RELAY_ACK_WINDOW", 10))
+        self.enterContext(patch.object(self.client, "_ack_window", 10))
         send_mock = self.enterContext(patch.object(self.client, "_send", side_effect=send))
         async with asyncio.timeout(2):
             self.assertEqual(await self.client.write_output_and_read_levels(RELAY, 1, 100), [100, 0, 0, 0])
         self.assertEqual([call.args[1] for call in send_mock.await_args_list], [OpCode.SINGLE_CHANNEL, READ_OUTPUT_STATUS])
 
+    async def test_zero_ack_window_goes_directly_to_status_readback(self) -> None:
+        def send(_sock, opcode, _address, _console, _source_ip, *_payload):
+            if opcode == OpCode.SINGLE_CHANNEL:
+                self.reply(RELAY_WRITE_REPLY, ON_ACK)
+            else:
+                self.status([100, 100, 0, 0])
+
+        with (
+            patch.object(self.client, "_ack_window", 0),
+            patch.object(self.client, "_send", side_effect=send) as send_mock,
+        ):
+            self.assertEqual(await self.client.write_output_and_read_levels(RELAY, 1, 100), [100, 100, 0, 0])
+        self.assertEqual([call.args[1] for call in send_mock.await_args_list], [OpCode.SINGLE_CHANNEL, READ_OUTPUT_STATUS])
+
+    async def test_status_read_uses_configured_initial_retry_interval(self) -> None:
+        with (
+            patch.object(self.client, "_retry_interval", 0.15),
+            patch.object(self.client, "_send", side_effect=lambda *args: self.status([0, 0, 0, 0])),
+            patch("custom_components.tis_smartbus.gateway.asyncio.wait", wraps=asyncio.wait) as wait,
+        ):
+            self.assertEqual(await self.client.read_outputs([RELAY]), {RELAY: [0, 0, 0, 0]})
+        self.assertEqual(wait.await_args.kwargs["timeout"], 0.15)
+
     async def test_ack_wait_respects_original_write_deadline(self) -> None:
         with (
-            patch("custom_components.tis_smartbus.gateway.RELAY_ACK_WINDOW", 10),
+            patch.object(self.client, "_ack_window", 10),
             patch.object(self.client, "_send") as send_mock,
         ):
             self.assertIsNone(await self.client.write_output_and_read_levels(RELAY, 1, 100, timeout=0.1))
@@ -176,7 +199,7 @@ class RelayAcknowledgmentTests(IsolatedAsyncioTestCase):
         sent = asyncio.Event()
 
         with (
-            patch("custom_components.tis_smartbus.gateway.RELAY_ACK_WINDOW", 10),
+            patch.object(self.client, "_ack_window", 10),
             patch.object(self.client, "_send", side_effect=lambda *args: sent.set()),
         ):
             async with asyncio.timeout(2):
@@ -201,7 +224,7 @@ class RelayAcknowledgmentTests(IsolatedAsyncioTestCase):
             else:
                 self.reply(RELAY_WRITE_REPLY, bytes.fromhex("01f8000400"))
 
-        self.enterContext(patch("custom_components.tis_smartbus.gateway.RELAY_ACK_WINDOW", 10))
+        self.enterContext(patch.object(self.client, "_ack_window", 10))
         send_mock = self.enterContext(patch.object(self.client, "_send", side_effect=send))
         async with asyncio.timeout(2):
             batch = asyncio.create_task(self.client.write_outputs_and_read_levels({RELAY: {1: 100}}))

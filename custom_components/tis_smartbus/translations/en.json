@@ -140,14 +140,31 @@
         "title": "Configure TIS SmartBus",
         "description": "To add modules, choose Reconfigure from the integration menu.",
         "data": {
+          "poll_interval": "Polling interval",
           "read_timeout": "Status read timeout",
           "stale_after": "Keep last reading for",
+          "pre_write_cache_max_age": "Maximum relay pre-write cache age",
           "writable_relays": "Writable relay channels"
         },
         "data_description": {
+          "poll_interval": "How often Home Assistant schedules a status refresh for this gateway. Shorter intervals create more bus traffic.",
           "read_timeout": "How long to wait for module status during a poll, setup, or relay check.",
           "stale_after": "How long to show the last known state during missed polls before marking a channel unavailable.",
+          "pre_write_cache_max_age": "Reuse a recent, verified polling reply before an explicit relay write. Use 0 to read the relay before every command.",
           "writable_relays": "Select the relays to show as switches under Controls on the module's device page. Use Set relays to change several switches together."
+        },
+        "sections": {
+          "advanced_timing": {
+            "name": "Advanced gateway timing",
+            "data": {
+              "read_retry_interval_ms": "Initial status retry interval",
+              "relay_ack_window_ms": "Relay acknowledgment window"
+            },
+            "data_description": {
+              "read_retry_interval_ms": "Wait between status requests during the first three seconds of a read. The gateway then retries every 300 ms.",
+              "relay_ack_window_ms": "Wait for a relay acknowledgment before starting a status read. Use 0 for immediate status readback."
+            }
+          }
         }
       }
     },
@@ -156,7 +173,10 @@
     },
     "error": {
       "invalid_relay_channels": "Select only channels from verified relay modules.",
-      "invalid_timing": "Enter a finite duration of at least one second."
+      "invalid_timing": "Enter a finite duration of at least one second.",
+      "invalid_poll_interval": "Enter a shorter polling interval.",
+      "invalid_cache_age": "Enter a finite duration of zero seconds or more.",
+      "invalid_advanced_timing": "Use at least 1 ms for the retry interval and 0 to 500 ms for the acknowledgment window."
     }
   },
   "exceptions": {

@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from importlib.resources import files
 import json
 import logging
@@ -24,14 +24,21 @@ from tis_smartbus import DEFAULT_PORT, Category, lookup
 
 from .const import (
     CONF_MODULES,
+    CONF_POLL_INTERVAL,
+    CONF_PRE_WRITE_CACHE_MAX_AGE,
+    CONF_READ_RETRY_INTERVAL_MS,
     CONF_READ_TIMEOUT,
+    CONF_RELAY_ACK_WINDOW_MS,
     CONF_STALE_AFTER,
     CONF_WRITABLE_RELAYS,
     DOMAIN,
     GATEWAY_NAME,
     MANUFACTURER,
     POLL_INTERVAL,
+    PRE_WRITE_CACHE_MAX_AGE,
+    READ_RETRY_INTERVAL_MS,
     READ_TIMEOUT,
+    RELAY_ACK_WINDOW_MS,
     STALE_AFTER,
 )
 from .gateway import MAX_OUTPUT_CHANNEL, BusAddress, TISGatewayClient
@@ -115,6 +122,13 @@ class Module:
 
 
 @dataclass(frozen=True, slots=True)
+class RelayPollObservation:
+    module: Module
+    received_at: float
+    connection_generation: int
+
+
+@dataclass(frozen=True, slots=True)
 class Reading[T: (str, int)]:
     """The most recent valid channel list and a lower bound on its receipt time."""
 
@@ -122,6 +136,7 @@ class Reading[T: (str, int)]:
     observed_since: float
     stale_after: float
     write_confirmed_since: float | None = None
+    relay_poll: RelayPollObservation | None = None
 
     @property
     def expires_at(self) -> float:
@@ -180,16 +195,25 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
     """Keep one gateway socket and retain healthy readings on a partial timeout."""
 
     def __init__(self, hass: HomeAssistant, entry: TISConfigEntry) -> None:
-        super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=POLL_INTERVAL)
+        self._poll_interval_seconds = entry.options.get(CONF_POLL_INTERVAL, POLL_INTERVAL.total_seconds())
+        super().__init__(
+            hass, _LOGGER, config_entry=entry, name=DOMAIN,
+            update_interval=timedelta(seconds=self._poll_interval_seconds),
+        )
         self.entry_id = entry.entry_id
         self.gateway_device_id: str | None = None
         self.host = entry.data[CONF_HOST]
         self._entry = entry
+        self._pre_write_cache_max_age = entry.options.get(CONF_PRE_WRITE_CACHE_MAX_AGE, PRE_WRITE_CACHE_MAX_AGE)
         self._read_timeout = entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT)
         self._stale_after = entry.options.get(CONF_STALE_AFTER, STALE_AFTER)
         self._device_registry = device_registry.async_get(hass)
         self._entity_registry = entity_registry.async_get(hass)
-        self._gateway = TISGatewayClient(self.host)
+        self._gateway = TISGatewayClient(
+            self.host,
+            retry_interval=entry.options.get(CONF_READ_RETRY_INTERVAL_MS, READ_RETRY_INTERVAL_MS) / 1000,
+            ack_window=entry.options.get(CONF_RELAY_ACK_WINDOW_MS, RELAY_ACK_WINDOW_MS) / 1000,
+        )
         self._poll_lock = asyncio.Lock()
         self._relay_waiters: Counter[BusAddress] = Counter()
         self._switch_batches: dict[BusAddress, _SwitchBatch] = {}
@@ -287,7 +311,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             reading is not None
             and reading.write_confirmed_since is not None
             and now - reading.write_confirmed_since < _WRITE_READ_REUSE_SECONDS
-            and reading.expires_at > now + POLL_INTERVAL.total_seconds()
+            and reading.expires_at > now + self._poll_interval_seconds
         )
 
     async def _async_update_data(self) -> GatewayData:
@@ -316,9 +340,11 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 # Keep prior readings during backoff and let them expire normally.
                 inputs: dict[BusAddress, list[str] | None] = dict.fromkeys(input_addresses)
                 outputs: dict[BusAddress, list[int] | None] = dict.fromkeys(output_addresses)
+                polled_outputs: dict[BusAddress, Reading[int]] = {}
                 deferred = False
                 if due_inputs or due_outputs:
                     await gateway.connect()
+                    modules_by_address = {module.address: module for module in modules}
                     # A slow module must not extend the freshness of earlier replies.
                     started_at = monotonic()
 
@@ -331,7 +357,16 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
 
                     def publish_output(address: BusAddress, values: list[int]) -> None:
                         previous = self.data or GatewayData({}, {})
-                        reading = Reading(tuple(values), started_at, self._stale_after)
+                        module = modules_by_address[address]
+                        relay_poll = None
+                        if (
+                            self._pre_write_cache_max_age
+                            and len(values) >= module.output_count
+                            and self.is_relay_module(module)
+                        ):
+                            relay_poll = RelayPollObservation(module, monotonic(), gateway.connection_generation)
+                        reading = Reading(tuple(values), started_at, self._stale_after, relay_poll=relay_poll)
+                        polled_outputs[address] = reading
                         self.data = GatewayData(previous.inputs, previous.outputs | {address: reading})
                         if self.last_update_success:
                             self.async_update_listeners(group=(address, "output"))
@@ -354,7 +389,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                 previous = self.data or GatewayData({}, {})
                 readings = GatewayData(
                     merge_readings(previous.inputs, inputs, started_at, self._stale_after),
-                    merge_readings(previous.outputs, outputs, started_at, self._stale_after),
+                    merge_readings(previous.outputs, outputs, started_at, self._stale_after) | polled_outputs,
                 )
                 received_status = any(
                     values is not None for replies in (inputs, outputs) for values in replies.values()
@@ -494,6 +529,45 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
         module = next((module for module in self.modules if module.address == address), None)
         self._require_writable_relay(module, address, channel)
 
+    def _cached_pre_write_levels(
+        self, module: Module, targets: Mapping[int, int], now: float,
+    ) -> list[int] | None:
+        """Use a fresh poll only when every requested channel needs an explicit write."""
+        if not self._pre_write_cache_max_age or self.data is None or module.address in self._output_retries:
+            return None
+        reading = self.data.outputs.get(module.address)
+        if reading is None or (observation := reading.relay_poll) is None:
+            return None
+        if (
+            now >= reading.expires_at
+            or now - observation.received_at >= self._pre_write_cache_max_age
+            or observation.connection_generation != self._gateway.connection_generation
+            or observation.module != module
+            or not self.is_relay_module(module)
+            or any(reading.values[channel - 1] == level for channel, level in targets.items())
+        ):
+            return None
+        return list(reading.values)
+
+    async def _read_before_relay_batch(
+        self, modules: Mapping[BusAddress, Module], requested: Mapping[BusAddress, dict[int, int]],
+    ) -> tuple[dict[BusAddress, list[int] | None], dict[BusAddress, list[int]]]:
+        """Read the modules that lack a usable cache entry before writes begin."""
+        fresh: dict[BusAddress, list[int] | None] = {}
+        while True:
+            now = monotonic()
+            cached = {
+                address: levels for address, targets in requested.items()
+                if address not in fresh
+                and (levels := self._cached_pre_write_levels(modules[address], targets, now)) is not None
+            }
+            missing = [address for address in requested if address not in fresh and address not in cached]
+            if not missing:
+                return fresh, cached
+            replies = await self._gateway.read_outputs(missing, self._read_timeout)
+            fresh.update((address, replies.get(address)) for address in missing)
+            # A cached observation can expire while another module is being read.
+
     async def async_set_relays(self, changes: dict[tuple[BusAddress, int], bool]) -> None:
         """Validate the batch and verify the final states once per module."""
         if not changes:
@@ -514,7 +588,8 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     requested.setdefault(address, {})[channel] = 100 if on else 0
 
                 await gateway.connect()
-                before = await gateway.read_outputs(list(requested), self._read_timeout)
+                fresh, cached = await self._read_before_relay_batch(modules, requested)
+                before = fresh | cached
                 pending = {}
                 for address, channels in requested.items():
                     levels = before.get(address)
@@ -523,13 +598,13 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                         placeholders = {"address": module.address_text, "channel": str(channel)}
                         self._require_current_writable_relay(address, channel)
                         if levels is None or len(levels) < channel:
-                            self._publish_outputs(before)
+                            self._publish_outputs(fresh)
                             raise HomeAssistantError(
                                 translation_domain=DOMAIN, translation_key="relay_status_missing",
                                 translation_placeholders=placeholders,
                             )
                         if not self.is_relay_module(module):
-                            self._publish_outputs(before)
+                            self._publish_outputs(fresh)
                             raise HomeAssistantError(
                                 translation_domain=DOMAIN, translation_key="relay_module_changed",
                                 translation_placeholders=placeholders,
@@ -538,7 +613,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                             pending.setdefault(address, {})[channel] = level
 
                 if not pending:
-                    self._publish_outputs(before)
+                    self._publish_outputs(fresh)
                     return
 
                 # A delayed reply from one module must not make another readback look newer.
@@ -560,7 +635,7 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
                     failed.extend(module_failures)
                     if not module_failures and levels is not None and len(levels) >= module.output_count:
                         confirmed_since[address] = confirmation_started
-                self._publish_outputs(before | confirmations, confirmed_since=confirmed_since)
+                self._publish_outputs(fresh | confirmations, confirmed_since=confirmed_since)
                 if failed:
                     raise HomeAssistantError(
                         translation_domain=DOMAIN, translation_key="relay_batch_unconfirmed",
@@ -630,7 +705,9 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
             assert module is not None
             try:
                 await self._gateway.connect()
-                levels = (await self._gateway.read_outputs([address], self._read_timeout))[address]
+                levels = self._cached_pre_write_levels(module, {channel: level}, monotonic())
+                if levels is None:
+                    levels = (await self._gateway.read_outputs([address], self._read_timeout))[address]
             except OSError as error:
                 await self._gateway.close()
                 self._publish_output_levels(address, None)

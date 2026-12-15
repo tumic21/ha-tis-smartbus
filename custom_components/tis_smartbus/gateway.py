@@ -11,6 +11,8 @@ from itertools import count
 import socket
 from typing import TYPE_CHECKING, Any, TypeVar
 
+from .const import READ_RETRY_INTERVAL_MS, RELAY_ACK_WINDOW_MS
+
 if TYPE_CHECKING:
     from tis_smartbus import DeviceType, DiscoveredDevice, Telegram
 
@@ -26,10 +28,10 @@ SMARTBUS_CONSOLE_ADDRESS = (200, 200)
 DEFAULT_TIMEOUT = 45
 MAX_OUTPUT_CHANNEL = 254  # Channel 255 addresses every output on the module.
 FAST_POLL_DURATION = 3.0
-FAST_REQUEST_INTERVAL = 0.075
+FAST_REQUEST_INTERVAL = READ_RETRY_INTERVAL_MS / 1000
 EXTENDED_REQUEST_INTERVAL = 0.3
 RELAY_WRITE_INTERVAL = 0.02
-RELAY_ACK_WINDOW = 0.1
+RELAY_ACK_WINDOW = RELAY_ACK_WINDOW_MS / 1000
 
 READ_INPUT_STATUS = 0x012C
 INPUT_STATUS_REPLY = 0x012D
@@ -100,14 +102,20 @@ def _validate_output_change(address: BusAddress, channel: int, level: int) -> No
 class TISGatewayClient:
     """Read and control a single gateway using one long-lived UDP listener."""
 
-    def __init__(self, host: str, *, port: int | None = None, bind_port: int | None = None) -> None:
+    def __init__(
+        self, host: str, *, port: int | None = None, bind_port: int | None = None,
+        retry_interval: float = FAST_REQUEST_INTERVAL, ack_window: float = RELAY_ACK_WINDOW,
+    ) -> None:
         from tis_smartbus import DEFAULT_PORT
 
         self._host = parse_gateway_host(host)
         self._target = (self._host, DEFAULT_PORT if port is None else port)
         self._bind_port = DEFAULT_PORT if bind_port is None else bind_port
+        self._retry_interval = retry_interval
+        self._ack_window = ack_window
         self._local_ip = "0.0.0.0"
         self._socket: socket.socket | None = None
+        self._connection_generation = 0
         self._listener: asyncio.Task[None] | None = None
         self._receive_error: OSError | None = None
         self._lifecycle_lock = asyncio.Lock()
@@ -148,7 +156,13 @@ class TISGatewayClient:
             self._receive_error = None
             self._device_types.clear()
             self._socket = sock
+            self._connection_generation += 1
             self._listener = asyncio.create_task(self._receive(sock))
+
+    @property
+    def connection_generation(self) -> int:
+        """Identify the socket session that supplied a cached observation."""
+        return self._connection_generation
 
     async def close(self) -> None:
         async with self._lifecycle_lock:
@@ -394,7 +408,7 @@ class TISGatewayClient:
                         self._pending[key] = accept
                         source_ip = self._local_ip if attempt % 2 == 0 else "0.0.0.0"
                         await self._send(sock, request_opcode, address, console, source_ip)
-                        interval = FAST_REQUEST_INTERVAL if now < fast_until else EXTENDED_REQUEST_INTERVAL
+                        interval = self._retry_interval if now < fast_until else EXTENDED_REQUEST_INTERVAL
                         await asyncio.wait((result,), timeout=min(interval, deadline - now))
                         if result.done():
                             return result.result()
@@ -412,7 +426,7 @@ class TISGatewayClient:
     ) -> Iterator[asyncio.Future[list[int] | None] | None]:
         device_type = self._device_types.get(address, 0)
         count = RELAY_ACK_OUTPUT_COUNTS.get(device_type, 0)
-        if channel > count or level not in (0, 100):
+        if not self._ack_window or channel > count or level not in (0, 100):
             yield None
             return
 
@@ -488,7 +502,7 @@ class TISGatewayClient:
                 except TimeoutError:
                     return None
                 if ack is not None:
-                    remaining = min(RELAY_ACK_WINDOW, deadline - loop.time())
+                    remaining = min(self._ack_window, deadline - loop.time())
                     await asyncio.wait((ack,), timeout=remaining)
                     if ack.done() and (levels := ack.result()) is not None:
                         return levels
@@ -538,7 +552,7 @@ class TISGatewayClient:
                     deadline = loop.time() + timeout
                     await asyncio.wait(
                         [ack for replies in acks.values() for ack in replies],
-                        timeout=min(RELAY_ACK_WINDOW, timeout),
+                        timeout=min(self._ack_window, timeout),
                     )
                     for address, replies in acks.items():
                         if len(replies) != len(changes[address]):

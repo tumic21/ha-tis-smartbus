@@ -6,7 +6,22 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntryState
 
-from .const import CONF_MODULES, CONF_READ_TIMEOUT, CONF_STALE_AFTER, CONF_WRITABLE_RELAYS, READ_TIMEOUT, STALE_AFTER
+from .const import (
+    CONF_MODULES,
+    CONF_POLL_INTERVAL,
+    CONF_PRE_WRITE_CACHE_MAX_AGE,
+    CONF_READ_RETRY_INTERVAL_MS,
+    CONF_READ_TIMEOUT,
+    CONF_RELAY_ACK_WINDOW_MS,
+    CONF_STALE_AFTER,
+    CONF_WRITABLE_RELAYS,
+    POLL_INTERVAL,
+    PRE_WRITE_CACHE_MAX_AGE,
+    READ_RETRY_INTERVAL_MS,
+    READ_TIMEOUT,
+    RELAY_ACK_WINDOW_MS,
+    STALE_AFTER,
+)
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -21,7 +36,11 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: TISConf
     data = coordinator.data if coordinator is not None else None
     return {
         "entry_state": entry.state.value,
+        "poll_interval_seconds": entry.options.get(CONF_POLL_INTERVAL, POLL_INTERVAL.total_seconds()),
+        "pre_write_cache_max_age_seconds": entry.options.get(CONF_PRE_WRITE_CACHE_MAX_AGE, PRE_WRITE_CACHE_MAX_AGE),
+        "read_retry_interval_ms": entry.options.get(CONF_READ_RETRY_INTERVAL_MS, READ_RETRY_INTERVAL_MS),
         "read_timeout_seconds": entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT),
+        "relay_ack_window_ms": entry.options.get(CONF_RELAY_ACK_WINDOW_MS, RELAY_ACK_WINDOW_MS),
         "stale_after_seconds": entry.options.get(CONF_STALE_AFTER, STALE_AFTER),
         "module_count": len(modules),
         "input_channel_count": sum(module["input_count"] for module in modules),

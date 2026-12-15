@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict, replace
+from datetime import timedelta
 from itertools import batched
 from math import isfinite
 from typing import Any
@@ -21,6 +22,7 @@ from homeassistant.config_entries import (
 )
 from homeassistant.const import CONF_HOST, UnitOfTime
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import section
 from homeassistant.helpers import entity_registry
 from homeassistant.helpers.selector import (
     BooleanSelector,
@@ -36,12 +38,20 @@ from tis_smartbus import DEFAULT_PORT, Category, DiscoveredDevice
 from .const import (
     CONF_MODULES,
     CONF_MODULE_ADDRESSES,
+    CONF_POLL_INTERVAL,
+    CONF_PRE_WRITE_CACHE_MAX_AGE,
+    CONF_READ_RETRY_INTERVAL_MS,
     CONF_READ_TIMEOUT,
+    CONF_RELAY_ACK_WINDOW_MS,
     CONF_STALE_AFTER,
     CONF_WRITABLE_RELAYS,
     DOMAIN,
     GATEWAY_NAME,
+    POLL_INTERVAL,
+    PRE_WRITE_CACHE_MAX_AGE,
+    READ_RETRY_INTERVAL_MS,
     READ_TIMEOUT,
+    RELAY_ACK_WINDOW_MS,
     STALE_AFTER,
 )
 from .coordinator import Module, TISConfigEntry, format_module_name
@@ -54,6 +64,8 @@ _OUTPUT_SCAN_TIMEOUT = 2.4
 _SELECTED_MODULES = "discovered_modules"
 _RESCAN = "rescan"
 _DEEP_SCAN = "deep_scan"
+_ADVANCED_TIMING = "advanced_timing"
+_MAX_ACK_WINDOW_MS = 500
 
 
 def _addresses(user_input: dict[str, Any]) -> list[BusAddress]:
@@ -559,16 +571,32 @@ class TISOptionsFlow(OptionsFlowWithReload):
                     choices.append(SelectOptionDict(value=key, label=label))
 
         timing: dict[str, float] = {
+            CONF_POLL_INTERVAL: entry.options.get(CONF_POLL_INTERVAL, POLL_INTERVAL.total_seconds()),
             CONF_READ_TIMEOUT: entry.options.get(CONF_READ_TIMEOUT, READ_TIMEOUT),
             CONF_STALE_AFTER: entry.options.get(CONF_STALE_AFTER, STALE_AFTER),
+            CONF_PRE_WRITE_CACHE_MAX_AGE: entry.options.get(CONF_PRE_WRITE_CACHE_MAX_AGE, PRE_WRITE_CACHE_MAX_AGE),
+        }
+        advanced_timing = {
+            CONF_READ_RETRY_INTERVAL_MS: entry.options.get(CONF_READ_RETRY_INTERVAL_MS, READ_RETRY_INTERVAL_MS),
+            CONF_RELAY_ACK_WINDOW_MS: entry.options.get(CONF_RELAY_ACK_WINDOW_MS, RELAY_ACK_WINDOW_MS),
         }
         errors = {}
         if user_input is not None:
             updates: dict[str, Any] = {key: user_input.get(key, value) for key, value in timing.items()}
             errors = {
-                key: "invalid_timing" for key, seconds in updates.items()
-                if not isfinite(seconds) or seconds < 1
+                key: "invalid_cache_age" if key == CONF_PRE_WRITE_CACHE_MAX_AGE else "invalid_timing"
+                for key, seconds in updates.items()
+                if not isfinite(seconds) or seconds < (0 if key == CONF_PRE_WRITE_CACHE_MAX_AGE else 1)
             }
+            if CONF_POLL_INTERVAL not in errors and updates[CONF_POLL_INTERVAL] >= timedelta.max.total_seconds():
+                errors[CONF_POLL_INTERVAL] = "invalid_poll_interval"
+            advanced_input = user_input.get(_ADVANCED_TIMING, {})
+            advanced_updates = {key: advanced_input.get(key, default) for key, default in advanced_timing.items()}
+            retry = advanced_updates[CONF_READ_RETRY_INTERVAL_MS]
+            ack_window = advanced_updates[CONF_RELAY_ACK_WINDOW_MS]
+            if not isfinite(retry) or retry < 1 or not 0 <= ack_window <= _MAX_ACK_WINDOW_MS:
+                errors["base"] = "invalid_advanced_timing"
+            updates.update(advanced_updates)
             if CONF_WRITABLE_RELAYS in user_input:
                 selected = list(dict.fromkeys(user_input[CONF_WRITABLE_RELAYS]))
                 if not set(selected) <= {choice["value"] for choice in choices}:
@@ -578,16 +606,27 @@ class TISOptionsFlow(OptionsFlowWithReload):
             if not errors:
                 return self.async_create_entry(data={**entry.options, **updates})
 
-        seconds_selector = NumberSelector(
-            NumberSelectorConfig(min=1, step="any", unit_of_measurement=UnitOfTime.SECONDS),
-        )
         schema: dict[Any, Any] = {
-            probatio.Required(key, default=value): seconds_selector for key, value in timing.items()
+            probatio.Required(key, default=value): NumberSelector(NumberSelectorConfig(
+                min=0 if key == CONF_PRE_WRITE_CACHE_MAX_AGE else 1, step="any", unit_of_measurement=UnitOfTime.SECONDS,
+            ))
+            for key, value in timing.items()
         }
         if choices:
             schema[probatio.Optional(CONF_WRITABLE_RELAYS)] = SelectSelector(
                 SelectSelectorConfig(options=choices, multiple=True),
             )
+        schema[probatio.Optional(_ADVANCED_TIMING, default=dict)] = section(
+            probatio.Schema({
+                probatio.Required(CONF_READ_RETRY_INTERVAL_MS, default=advanced_timing[CONF_READ_RETRY_INTERVAL_MS]):
+                    NumberSelector(NumberSelectorConfig(min=1, step="any", unit_of_measurement="ms")),
+                probatio.Required(CONF_RELAY_ACK_WINDOW_MS, default=advanced_timing[CONF_RELAY_ACK_WINDOW_MS]):
+                    NumberSelector(NumberSelectorConfig(
+                        min=0, max=_MAX_ACK_WINDOW_MS, step="any", unit_of_measurement="ms",
+                    )),
+            }),
+            {"collapsed": "base" not in errors},
+        )
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
