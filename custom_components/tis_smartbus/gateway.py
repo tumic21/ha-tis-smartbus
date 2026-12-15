@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from ipaddress import IPv4Address
 from itertools import count
 import socket
@@ -29,11 +29,14 @@ FAST_POLL_DURATION = 3.0
 FAST_REQUEST_INTERVAL = 0.075
 EXTENDED_REQUEST_INTERVAL = 0.3
 RELAY_WRITE_INTERVAL = 0.02
+RELAY_ACK_WINDOW = 0.1
 
 READ_INPUT_STATUS = 0x012C
 INPUT_STATUS_REPLY = 0x012D
+RELAY_WRITE_REPLY = 0x0032
 READ_OUTPUT_STATUS = 0x0033
 OUTPUT_STATUS_REPLY = 0x0034
+RELAY_ACK_OUTPUT_COUNTS = {0x01A8: 4}  # Verified RLY-4CH-10A acknowledgment format.
 INPUT_STATES = {0: "closed", 1: "open", 2: "disabled"}
 INPUT_COUNTS = {0x0076: (4,), 0x2332: range(4)}
 
@@ -111,7 +114,7 @@ class TISGatewayClient:
         self._send_lock = asyncio.Lock()
         self._discovery_lock = asyncio.Lock()
         self._request_locks: dict[tuple[int, BusAddress], asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._pending: dict[tuple[int, BusAddress], Callable[[Telegram], None]] = {}
+        self._pending: dict[tuple[int, BusAddress] | tuple[int, BusAddress, int], Callable[[Telegram], None]] = {}
         self._deferred_output_deadlines: dict[BusAddress, float] = {}
         self._waiters: set[asyncio.Future[Any]] = set()
         self._discovery: Callable[[Telegram], None] | None = None
@@ -186,7 +189,10 @@ class TISGatewayClient:
                 reply = parse(packet)
                 if reply is None or not reply.crc_ok:
                     continue
-                accept = self._pending.get((reply.opcode, reply.source))
+                if reply.opcode == RELAY_WRITE_REPLY and reply.content:
+                    accept = self._pending.get((reply.opcode, reply.source, reply.content[0]))
+                else:
+                    accept = self._pending.get((reply.opcode, reply.source))
                 if accept is not None:
                     accept(reply)
                 if self._discovery is not None:
@@ -400,6 +406,43 @@ class TISGatewayClient:
             self._waiters.discard(result)
             result.cancel()
 
+    @contextmanager
+    def _expect_relay_ack(
+        self, address: BusAddress, channel: int, level: int,
+    ) -> Iterator[asyncio.Future[list[int] | None] | None]:
+        device_type = self._device_types.get(address, 0)
+        count = RELAY_ACK_OUTPUT_COUNTS.get(device_type, 0)
+        if channel > count or level not in (0, 100):
+            yield None
+            return
+
+        key = (RELAY_WRITE_REPLY, address, channel)
+        result: asyncio.Future[list[int] | None] = asyncio.get_running_loop().create_future()
+
+        def accept(reply: Telegram) -> None:
+            if result.done() or reply.device_type != device_type or (reply.tgt_subnet, reply.tgt_device) != (255, 255):
+                return
+            payload = reply.content
+            if len(payload) != 4 + (count + 7) // 8 or payload[3] != count:
+                return
+            if payload[1] == 0xF5:
+                result.set_result(None)
+            elif payload[1] == 0xF8 and payload[2] == level:
+                bitmap = int.from_bytes(payload[4:], "little")
+                levels = [100 if bitmap & (1 << bit) else 0 for bit in range(count)]
+                if levels[channel - 1] == level:
+                    result.set_result(levels)
+
+        self._pending[key] = accept
+        self._waiters.add(result)
+        try:
+            yield result
+        finally:
+            self._pending.pop(key, None)
+            self._waiters.discard(result)
+            if not result.cancel() and not result.cancelled():
+                result.exception()  # Retrieve any receive error if the caller exited before waiting.
+
     async def write_output(
         self, address: BusAddress, channel: int, level: int, timeout: float = DEFAULT_TIMEOUT,
     ) -> int | None:
@@ -423,29 +466,39 @@ class TISGatewayClient:
         console = SMARTBUS_CONSOLE_ADDRESS if address == TISAPI_CONSOLE_ADDRESS else TISAPI_CONSOLE_ADDRESS
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
-        async with self._reserve(OUTPUT_STATUS_REPLY, address, deadline) as reserved:
-            if not reserved:
+        async with (
+            self._reserve(RELAY_WRITE_REPLY, address, deadline) as write_reserved,
+            self._reserve(OUTPUT_STATUS_REPLY, address, deadline) as read_reserved,
+        ):
+            if not (write_reserved and read_reserved):
                 return None
-            try:
-                async with asyncio.timeout_at(deadline):
-                    async with self._send_lock:
-                        if loop.time() >= deadline:
-                            return None
-                        if before_send is not None:
-                            before_send(address, channel)
-                        await self._send(
-                            sock, OpCode.SINGLE_CHANNEL, address, console,
-                            self._local_ip, single_channel(channel, level),
-                        )
-            except TimeoutError:
-                return None
+            with ExitStack() as acknowledgments:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        async with self._send_lock:
+                            if loop.time() >= deadline:
+                                return None
+                            if before_send is not None:
+                                before_send(address, channel)
+                            ack = acknowledgments.enter_context(self._expect_relay_ack(address, channel, level))
+                            await self._send(
+                                sock, OpCode.SINGLE_CHANNEL, address, console,
+                                self._local_ip, single_channel(channel, level),
+                            )
+                except TimeoutError:
+                    return None
+                if ack is not None:
+                    remaining = min(RELAY_ACK_WINDOW, deadline - loop.time())
+                    await asyncio.wait((ack,), timeout=remaining)
+                    if ack.done() and (levels := ack.result()) is not None:
+                        return levels
             return await self._poll(
                 sock, address, console, READ_OUTPUT_STATUS, OUTPUT_STATUS_REPLY, decode_outputs, deadline,
             )
 
     async def write_outputs_and_read_levels(
         self, changes: dict[BusAddress, dict[int, int]], timeout: float = DEFAULT_TIMEOUT,
-        *, before_send: BeforeWrite | None = None,
+        *, before_send: BeforeWrite | None = None, expected: dict[BusAddress, dict[int, int]] | None = None,
     ) -> dict[BusAddress, list[int] | None]:
         """Send each requested write once, then read status for the affected modules."""
         from tis_smartbus import OpCode
@@ -456,17 +509,50 @@ class TISGatewayClient:
             console = SMARTBUS_CONSOLE_ADDRESS if address == TISAPI_CONSOLE_ADDRESS else TISAPI_CONSOLE_ADDRESS
             for channel, level in channels.items():
                 _validate_output_change(address, channel, level)
-                commands.append((address, channel, console, single_channel(channel, level)))
+                commands.append((address, channel, level, console, single_channel(channel, level)))
         if not commands:
             return {}
 
         sock = self._active_socket()
-        async with self._send_lock:
-            for index, (address, channel, console, content) in enumerate(commands):
-                if index:
-                    await asyncio.sleep(RELAY_WRITE_INTERVAL)
-                async with asyncio.timeout(timeout):
-                    if before_send is not None:
-                        before_send(address, channel)
-                    await self._send(sock, OpCode.SINGLE_CHANNEL, address, console, self._local_ip, content)
-        return await self.read_outputs([address for address, channels in changes.items() if channels], timeout)
+        addresses = [address for address, channels in changes.items() if channels]
+        confirmed: dict[BusAddress, list[int] | None] = {}
+        acks: dict[BusAddress, list[asyncio.Future[list[int] | None]]] = defaultdict(list)
+        async with AsyncExitStack() as reservations:
+            # Keep each module's command and confirmation together, including overlapping batches.
+            for address in sorted(addresses):
+                await reservations.enter_async_context(self._request_locks[RELAY_WRITE_REPLY, address])
+            with ExitStack() as acknowledgments:
+                async with self._send_lock:
+                    for index, (address, channel, level, console, content) in enumerate(commands):
+                        if index:
+                            await asyncio.sleep(RELAY_WRITE_INTERVAL)
+                        async with asyncio.timeout(timeout):
+                            if before_send is not None:
+                                before_send(address, channel)
+                            ack = acknowledgments.enter_context(self._expect_relay_ack(address, channel, level))
+                            if ack is not None:
+                                acks[address].append(ack)
+                            await self._send(sock, OpCode.SINGLE_CHANNEL, address, console, self._local_ip, content)
+                if acks:
+                    loop = asyncio.get_running_loop()
+                    deadline = loop.time() + timeout
+                    await asyncio.wait(
+                        [ack for replies in acks.values() for ack in replies],
+                        timeout=min(RELAY_ACK_WINDOW, timeout),
+                    )
+                    for address, replies in acks.items():
+                        if len(replies) != len(changes[address]):
+                            continue
+                        snapshots = [reply.result() if reply.done() else None for reply in replies]
+                        final = snapshots[-1]
+                        targets = (expected or {}).get(address, {}) | changes[address]
+                        if final is not None and None not in snapshots and all(
+                            1 <= channel <= len(final) and final[channel - 1] == level
+                            for channel, level in targets.items()
+                        ):
+                            confirmed[address] = final
+                    timeout = max(0, deadline - loop.time())
+            unconfirmed = [address for address in addresses if address not in confirmed]
+            if unconfirmed:
+                confirmed.update(await self.read_outputs(unconfirmed, timeout))
+        return {address: confirmed.get(address) for address in addresses}

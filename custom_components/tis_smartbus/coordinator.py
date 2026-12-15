@@ -543,7 +543,9 @@ class TISCoordinator(DataUpdateCoordinator[GatewayData]):
 
                 # A delayed reply from one module must not make another readback look newer.
                 confirmation_started = monotonic()
-                after = await gateway.write_outputs_and_read_levels(pending, self._read_timeout, before_send=before_send)
+                after = await gateway.write_outputs_and_read_levels(
+                    pending, self._read_timeout, before_send=before_send, expected=requested,
+                )
                 confirmations = {address: after.get(address) for address in pending}
                 confirmed_since = {}
                 failed = []

@@ -760,6 +760,7 @@ class SmartBusTests(IsolatedAsyncioTestCase):
                 self.gateway.read_outputs.assert_awaited_once_with([address], 5.0)
                 self.gateway.write_outputs_and_read_levels.assert_awaited_once_with(
                     {address: dict.fromkeys(range(1, 12), level)}, 5.0, before_send=ANY,
+                    expected={address: dict.fromkeys(range(1, 12), level)},
                 )
                 self.gateway.write_output_and_read_levels.assert_not_awaited()
                 self.assertEqual(self.coordinator.data.outputs[address].values, tuple(final_levels))
